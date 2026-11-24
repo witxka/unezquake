@@ -130,6 +130,21 @@ qbool VK_CreateSwapChain(SDL_Window* window, VkInstance instance, VkSurfaceKHR s
 
 void VK_DestroySwapChain(void)
 {
+	if (vk_options.swapChain.framebuffers) {
+		uint32_t i;
+
+		for (i = 0; i < vk_options.swapChain.imageCount; ++i) {
+			if (vk_options.swapChain.framebuffers[i] != VK_NULL_HANDLE) {
+				vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.swapChain.framebuffers[i], NULL);
+			}
+		}
+
+		Q_free(vk_options.swapChain.framebuffers);
+		vk_options.swapChain.framebuffers = NULL;
+	}
+
+	VK_DestroyDepthResources();
+
 	if (vk_options.swapChain.imageViews) {
 		uint32_t i;
 

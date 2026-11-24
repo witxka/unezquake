@@ -29,10 +29,355 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "vk_local.h"
 #include "r_renderer.h"
+#include "r_matrix.h"
 #include "gl_framebuffer.h"
 #include "r_texture.h"
 
 vk_options_t vk_options;
+
+static VkCommandBuffer vk_current_cmd;
+
+/* ------------------------------------------------------------------ */
+/* 3D world draw path (WIP)                                            */
+/*                                                                     */
+/* renderer.DrawWorld() runs while the engine is in its 3D state, but   */
+/* the Vulkan render pass only begins in VK_Present() (at swap time),   */
+/* by which point the matrices have been switched to 2D.  So the world  */
+/* is converted to triangles here (with the 3D MVP captured) and the    */
+/* actual Vulkan draw is replayed in VK_Present().                      */
+
+static vk_world_vertex_t* vk_world_vertices;
+static size_t vk_world_vertex_count;
+static size_t vk_world_vertex_capacity;
+static float vk_world_mvp[16];
+
+static void VK_WorldEmitTriangle(const float* v0, const float* v1, const float* v2)
+{
+	vk_world_vertex_t* out;
+
+	if (vk_world_vertex_count + 3 > vk_world_vertex_capacity) {
+		size_t new_capacity = max(vk_world_vertex_capacity * 2, 4096);
+		vk_world_vertices = Q_realloc(vk_world_vertices, new_capacity * sizeof(vk_world_vertices[0]));
+		vk_world_vertex_capacity = new_capacity;
+	}
+
+	out = vk_world_vertices + vk_world_vertex_count;
+
+	VectorCopy(v0, out[0].position);
+	VectorCopy(v1, out[1].position);
+	VectorCopy(v2, out[2].position);
+
+	out[0].texcoord[0] = v0[3]; out[0].texcoord[1] = v0[4];
+	out[1].texcoord[0] = v1[3]; out[1].texcoord[1] = v1[4];
+	out[2].texcoord[0] = v2[3]; out[2].texcoord[1] = v2[4];
+
+	vk_world_vertex_count += 3;
+}
+
+void VK_DrawWorld(void)
+{
+	model_t* world = cl.worldmodel;
+	int i;
+
+	vk_world_vertex_count = 0;
+
+	if (!world || world->type != mod_brush) {
+		return;
+	}
+
+	for (i = 0; i < world->nummodelsurfaces; ++i) {
+		msurface_t* surf = world->surfaces + world->firstmodelsurface + i;
+		glpoly_t* poly;
+
+		/* Sky and turbulent (water/lava/slime) surfaces need dedicated
+		 * shaders; skip them for now. */
+		if (surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB)) {
+			continue;
+		}
+
+		for (poly = surf->polys; poly; poly = poly->next) {
+			int k;
+
+			for (k = 1; k + 1 < poly->numverts; ++k) {
+				VK_WorldEmitTriangle(poly->verts[0], poly->verts[k], poly->verts[k + 1]);
+			}
+		}
+	}
+
+	/* R_MultiplyMatrix(lhs, rhs, target) computes target = rhs * lhs, so
+	 * pass modelview first to get projection * modelview. */
+	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), vk_world_mvp);
+}
+
+void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
+{
+	/* WIP: brush entities are not transformed/queued yet. */
+	(void)ent; (void)polygonOffset; (void)caustics;
+}
+
+static qbool VK_WorldVertexBufferCreate(VkDeviceSize size)
+{
+	VkBufferCreateInfo bufferInfo = { 0 };
+	VkMemoryRequirements memRequirements;
+	VkPhysicalDeviceMemoryProperties memoryProperties;
+	VkMemoryAllocateInfo memAllocInfo = { 0 };
+	uint32_t i;
+
+	if (vk_options.worldVertexBuffer != VK_NULL_HANDLE) {
+		if (vk_options.worldVertexMapped) {
+			vkUnmapMemory(vk_options.logicalDevice, vk_options.worldVertexMemory);
+			vk_options.worldVertexMapped = NULL;
+		}
+		vkDestroyBuffer(vk_options.logicalDevice, vk_options.worldVertexBuffer, NULL);
+		vk_options.worldVertexBuffer = VK_NULL_HANDLE;
+	}
+	if (vk_options.worldVertexMemory != VK_NULL_HANDLE) {
+		vkFreeMemory(vk_options.logicalDevice, vk_options.worldVertexMemory, NULL);
+		vk_options.worldVertexMemory = VK_NULL_HANDLE;
+	}
+
+	bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bufferInfo.size = size;
+	bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk_options.logicalDevice, &bufferInfo, NULL, &vk_options.worldVertexBuffer) != VK_SUCCESS) {
+		return false;
+	}
+
+	vkGetBufferMemoryRequirements(vk_options.logicalDevice, vk_options.worldVertexBuffer, &memRequirements);
+	vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
+	for (i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+		if ((memRequirements.memoryTypeBits & (1u << i)) &&
+			(memoryProperties.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+			(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+			break;
+		}
+	}
+	if (i == memoryProperties.memoryTypeCount) {
+		i = 0;
+	}
+
+	memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	memAllocInfo.allocationSize = memRequirements.size;
+	memAllocInfo.memoryTypeIndex = i;
+	if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &vk_options.worldVertexMemory) != VK_SUCCESS) {
+		return false;
+	}
+	if (vkBindBufferMemory(vk_options.logicalDevice, vk_options.worldVertexBuffer, vk_options.worldVertexMemory, 0) != VK_SUCCESS) {
+		return false;
+	}
+	if (vkMapMemory(vk_options.logicalDevice, vk_options.worldVertexMemory, 0, VK_WHOLE_SIZE, 0, &vk_options.worldVertexMapped) != VK_SUCCESS) {
+		vk_options.worldVertexMapped = NULL;
+		return false;
+	}
+
+	vk_options.worldVertexCapacity = size;
+	return true;
+}
+
+static qbool VK_WorldVertexBufferEnsure(VkDeviceSize size)
+{
+	if (vk_options.worldVertexBuffer != VK_NULL_HANDLE && vk_options.worldVertexCapacity >= size) {
+		return vk_options.worldVertexMapped != NULL;
+	}
+
+	return VK_WorldVertexBufferCreate(max(size, 1024 * 1024));
+}
+
+static void VK_RecordWorldDraw(void)
+{
+	VkDeviceSize offset = 0;
+	VkDeviceSize size;
+
+	if (vk_world_vertex_count == 0 || vk_options.worldPipeline == VK_NULL_HANDLE) {
+		return;
+	}
+
+	size = vk_world_vertex_count * sizeof(vk_world_vertices[0]);
+	if (!VK_WorldVertexBufferEnsure(size)) {
+		return;
+	}
+
+	memcpy(vk_options.worldVertexMapped, vk_world_vertices, size);
+
+	vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
+	vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(vk_world_mvp), vk_world_mvp);
+	vkCmdBindVertexBuffers(vk_current_cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
+	vkCmdDraw(vk_current_cmd, (uint32_t)vk_world_vertex_count, 1, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Debug frame capture: set EZQ_VK_CAPTURE=/path/file.ppm to write the  */
+/* first frame that contains world geometry.  Used for automated        */
+/* verification of the Vulkan output on headless/remote setups.         */
+
+static struct {
+	qbool enabled;
+	qbool recorded;
+	qbool captured;
+	const char* path;
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	uint32_t width;
+	uint32_t height;
+} vk_capture;
+
+static void VK_CaptureRecord(VkCommandBuffer cmd, uint32_t imageIndex)
+{
+	VkBufferCreateInfo bufferInfo = { 0 };
+	VkMemoryRequirements memRequirements;
+	VkPhysicalDeviceMemoryProperties memoryProperties;
+	VkMemoryAllocateInfo memAllocInfo = { 0 };
+	VkImageMemoryBarrier barrier = { 0 };
+	VkBufferImageCopy region = { 0 };
+	uint32_t i;
+
+	if (!vk_capture.enabled) {
+		const char* path = getenv("EZQ_VK_CAPTURE");
+
+		if (!path || !*path || vk_world_vertex_count == 0) {
+			return;
+		}
+		vk_capture.enabled = true;
+		vk_capture.path = path;
+		vk_capture.width = vk_options.swapChain.imageSize.width;
+		vk_capture.height = vk_options.swapChain.imageSize.height;
+
+		bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bufferInfo.size = (VkDeviceSize)vk_capture.width * vk_capture.height * 4;
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		if (vkCreateBuffer(vk_options.logicalDevice, &bufferInfo, NULL, &vk_capture.buffer) != VK_SUCCESS) {
+			vk_capture.enabled = false;
+			return;
+		}
+		vkGetBufferMemoryRequirements(vk_options.logicalDevice, vk_capture.buffer, &memRequirements);
+		vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
+		for (i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+			if ((memRequirements.memoryTypeBits & (1u << i)) &&
+				(memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+				break;
+			}
+		}
+		if (i == memoryProperties.memoryTypeCount) {
+			i = 0;
+		}
+		memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		memAllocInfo.allocationSize = memRequirements.size;
+		memAllocInfo.memoryTypeIndex = i;
+		if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &vk_capture.memory) != VK_SUCCESS) {
+			vkDestroyBuffer(vk_options.logicalDevice, vk_capture.buffer, NULL);
+			vk_capture.enabled = false;
+			return;
+		}
+		vkBindBufferMemory(vk_options.logicalDevice, vk_capture.buffer, vk_capture.memory, 0);
+	}
+	if (vk_capture.recorded) {
+		return;
+	}
+
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = vk_options.swapChain.images[imageIndex];
+	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier.subresourceRange.levelCount = 1;
+	barrier.subresourceRange.layerCount = 1;
+	barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+		0, NULL, 0, NULL, 1, &barrier);
+
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = vk_capture.width;
+	region.imageExtent.height = vk_capture.height;
+	region.imageExtent.depth = 1;
+	vkCmdCopyImageToBuffer(cmd, vk_options.swapChain.images[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk_capture.buffer, 1, &region);
+
+	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	barrier.dstAccessMask = 0;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+		0, NULL, 0, NULL, 1, &barrier);
+
+	vk_capture.recorded = true;
+}
+
+static void VK_CaptureFinish(void)
+{
+	VkFormat format = vk_options.physicalDeviceSurfaceFormat.format;
+	uint8_t* pixels;
+	FILE* file;
+	size_t count = (size_t)vk_capture.width * vk_capture.height;
+	size_t nonblack = 0;
+	size_t i;
+	qbool bgr = (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB);
+
+	if (!vk_capture.recorded || vk_capture.captured) {
+		return;
+	}
+	vk_capture.captured = true;
+
+	vkDeviceWaitIdle(vk_options.logicalDevice);
+	if (vkMapMemory(vk_options.logicalDevice, vk_capture.memory, 0, VK_WHOLE_SIZE, 0, (void**)&pixels) != VK_SUCCESS) {
+		return;
+	}
+
+	file = fopen(vk_capture.path, "wb");
+	if (file) {
+		fprintf(file, "P6\n%u %u\n255\n", vk_capture.width, vk_capture.height);
+		for (i = 0; i < count; ++i) {
+			const uint8_t* p = pixels + i * 4;
+			uint8_t rgb[3];
+
+			rgb[0] = bgr ? p[2] : p[0];
+			rgb[1] = p[1];
+			rgb[2] = bgr ? p[0] : p[2];
+			fwrite(rgb, 1, sizeof(rgb), file);
+			if (rgb[0] > 16 || rgb[1] > 16 || rgb[2] > 16) {
+				++nonblack;
+			}
+		}
+		fclose(file);
+	}
+	vkUnmapMemory(vk_options.logicalDevice, vk_capture.memory);
+
+	{
+		FILE* log = fopen("/tmp/opencode/vk_capture.log", "w");
+
+		if (log) {
+			fprintf(log, "captured %ux%u format=%d nonblack=%.4f\n",
+				vk_capture.width, vk_capture.height, (int)format, (double)nonblack / (double)count);
+			fclose(log);
+		}
+	}
+}
+
+/* 'source' is the GLC float[VERTEXSIZE] */
+int VK_BrushModelCopyVertToBuffer(model_t* mod, void* vbo_buffer_, int position, float* source, int lightmap, int material, float scaleS, float scaleT, msurface_t* surf, qbool has_fb_texture, qbool has_luma_texture)
+{
+	glc_vbo_world_vert_t* target = (glc_vbo_world_vert_t*)vbo_buffer_ + position;
+
+	(void)mod; (void)material; (void)has_fb_texture; (void)has_luma_texture;
+
+	VectorCopy(source, target->position);
+	target->position[3] = 0.0f;
+	target->material_coords[0] = source[3] * (scaleS ? scaleS : 1);
+	target->material_coords[1] = source[4] * (scaleT ? scaleT : 1);
+	target->detail_coords[0] = source[7];
+	target->detail_coords[1] = source[8];
+	target->lightmap_coords[0] = source[5];
+	target->lightmap_coords[1] = source[6];
+	target->lightmap_coords[2] = (float)lightmap;
+	target->lightmap_coords[3] = 0.0f;
+	target->flatstyle = 0.0f;
+
+	return position + 1;
+}
 
 /* ------------------------------------------------------------------ */
 
@@ -80,8 +425,12 @@ qbool VK_CreateFramebuffers(void)
 {
 	uint32_t i;
 	VkFramebufferCreateInfo fbInfo = { 0 };
+	VkImageView attachments[2];
 
 	if (vk_options.swapChain.imageCount == 0 || !VK_RenderPassGet(vk_renderpass_none)) {
+		return false;
+	}
+	if (vk_options.depthImageView == VK_NULL_HANDLE) {
 		return false;
 	}
 
@@ -90,13 +439,15 @@ qbool VK_CreateFramebuffers(void)
 
 	fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
 	fbInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
-	fbInfo.attachmentCount = 1;
+	fbInfo.attachmentCount = 2;
+	fbInfo.pAttachments = attachments;
 	fbInfo.width = vk_options.swapChain.imageSize.width;
 	fbInfo.height = vk_options.swapChain.imageSize.height;
 	fbInfo.layers = 1;
 
 	for (i = 0; i < vk_options.swapChain.imageCount; ++i) {
-		fbInfo.pAttachments = &vk_options.swapChain.imageViews[i];
+		attachments[0] = vk_options.swapChain.imageViews[i];
+		attachments[1] = vk_options.depthImageView;
 		if (vkCreateFramebuffer(vk_options.logicalDevice, &fbInfo, NULL, &vk_options.swapChain.framebuffers[i]) != VK_SUCCESS) {
 			Con_Printf("vulkan: failed to create framebuffer %u\n", i);
 			return false;
@@ -108,10 +459,11 @@ qbool VK_CreateFramebuffers(void)
 
 void VK_Present(void)
 {
+
 	uint32_t imageIndex = 0;
 	uint32_t i;
 	VkRenderPassBeginInfo renderPassInfo = { 0 };
-	VkClearValue clearValue = { 0 };
+	VkClearValue clearValues[2] = { 0 };
 	VkSubmitInfo submitInfo = { 0 };
 	VkPresentInfoKHR presentInfo = { 0 };
 	VkPipelineStageFlags waitDstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -132,6 +484,7 @@ void VK_Present(void)
 	}
 
 	cmd = vk_options.commandBuffers[imageIndex];
+	vk_current_cmd = cmd;
 	vkResetCommandBuffer(cmd, 0);
 
 	{
@@ -140,10 +493,12 @@ void VK_Present(void)
 		vkBeginCommandBuffer(cmd, &beginInfo);
 	}
 
-	clearValue.color.float32[0] = 0.0f;
-	clearValue.color.float32[1] = 0.0f;
-	clearValue.color.float32[2] = 0.0f;
-	clearValue.color.float32[3] = 1.0f;
+	clearValues[0].color.float32[0] = 0.0f;
+	clearValues[0].color.float32[1] = 0.0f;
+	clearValues[0].color.float32[2] = 0.0f;
+	clearValues[0].color.float32[3] = 1.0f;
+	clearValues[1].depthStencil.depth = 1.0f;
+	clearValues[1].depthStencil.stencil = 0;
 
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
@@ -151,10 +506,12 @@ void VK_Present(void)
 	renderPassInfo.renderArea.offset.x = 0;
 	renderPassInfo.renderArea.offset.y = 0;
 	renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
-	renderPassInfo.clearValueCount = 1;
-	renderPassInfo.pClearValues = &clearValue;
+	renderPassInfo.clearValueCount = 2;
+	renderPassInfo.pClearValues = clearValues;
 
 	vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+	VK_RecordWorldDraw();
 
 	if (vk_hud_draw_count > 0 && vk_options.hudVertexBuffer != VK_NULL_HANDLE) {
 		VkDeviceSize vertexOffset = 0;
@@ -187,6 +544,7 @@ void VK_Present(void)
 	}
 
 	vkCmdEndRenderPass(cmd);
+	VK_CaptureRecord(cmd, imageIndex);
 	vkEndCommandBuffer(cmd);
 
 	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -202,6 +560,8 @@ void VK_Present(void)
 	presentInfo.pSwapchains = &vk_options.swapChain.handle;
 	presentInfo.pImageIndices = &imageIndex;
 	vkQueuePresentKHR(vk_options.presentQueue, &presentInfo);
+
+	VK_CaptureFinish();
 
 	VK_HudResetFrame();
 }
@@ -236,6 +596,11 @@ qbool VK_Initialise(SDL_Window* window)
 		return false;
 	}
 
+	if (!VK_CreateDepthResources()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
 	if (!VK_RenderPassCreate(vk_renderpass_none)) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
@@ -247,6 +612,11 @@ qbool VK_Initialise(SDL_Window* window)
 	}
 
 	if (!VK_CreateGraphicsPipelines()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
+	if (!VK_CreateWorldPipeline()) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
@@ -290,6 +660,14 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 			vkDestroySampler(vk_options.logicalDevice, vk_options.hudSampler, NULL);
 			vk_options.hudSampler = VK_NULL_HANDLE;
 		}
+		if (vk_options.worldPipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
+			vk_options.worldPipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.worldPipelineLayout) {
+			vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
+			vk_options.worldPipelineLayout = VK_NULL_HANDLE;
+		}
 
 		if (vk_options.hudVertexMapped && vk_options.hudVertexMemory) {
 			vkUnmapMemory(vk_options.logicalDevice, vk_options.hudVertexMemory);
@@ -303,6 +681,23 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 			vkFreeMemory(vk_options.logicalDevice, vk_options.hudVertexMemory, NULL);
 			vk_options.hudVertexMemory = VK_NULL_HANDLE;
 		}
+
+		if (vk_options.worldVertexMapped && vk_options.worldVertexMemory) {
+			vkUnmapMemory(vk_options.logicalDevice, vk_options.worldVertexMemory);
+		}
+		vk_options.worldVertexMapped = NULL;
+		if (vk_options.worldVertexBuffer) {
+			vkDestroyBuffer(vk_options.logicalDevice, vk_options.worldVertexBuffer, NULL);
+			vk_options.worldVertexBuffer = VK_NULL_HANDLE;
+		}
+		if (vk_options.worldVertexMemory) {
+			vkFreeMemory(vk_options.logicalDevice, vk_options.worldVertexMemory, NULL);
+			vk_options.worldVertexMemory = VK_NULL_HANDLE;
+		}
+		Q_free(vk_world_vertices);
+		vk_world_vertices = NULL;
+		vk_world_vertex_capacity = 0;
+		vk_world_vertex_count = 0;
 
 		if (vk_options.commandPool) {
 			vkDestroyCommandPool(vk_options.logicalDevice, vk_options.commandPool, NULL);
@@ -344,7 +739,6 @@ static void VK_Stub_ApplyRenderingState(r_state_id state) { (void)state; }
 static void VK_Stub_PrepareModelRendering(qbool vid_restart) { (void)vid_restart; }
 static void VK_Stub_PrepareAliasModel(model_t* model, aliashdr_t* hdr) { (void)model; (void)hdr; }
 static void VK_Stub_DrawSky(void) {}
-static void VK_Stub_DrawWorld(void) {}
 static void VK_Stub_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose2, texture_ref texture, texture_ref fb_texture, qbool outline, int effects, int render_effects, float lerpfrac)
 { (void)ent; (void)model; (void)pose1; (void)pose2; (void)texture; (void)fb_texture; (void)outline; (void)effects; (void)render_effects; (void)lerpfrac; }
 static void VK_Stub_DrawAliasModelShadow(entity_t* ent) { (void)ent; }
@@ -357,9 +751,6 @@ static void VK_Stub_DrawClassicParticles(int cluster) { (void)cluster; }
 static void VK_Stub_DrawDisc(void) {}
 static void VK_Stub_SetupGL(void) {}
 static void VK_Stub_ChainBrushModelSurfaces(model_t* model, entity_t* ent) { (void)model; (void)ent; }
-static void VK_Stub_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics) { (void)ent; (void)polygonOffset; (void)caustics; }
-static int VK_Stub_BrushModelCopyVertToBuffer(model_t* mod, void* vbo_buffer_, int position, float* source, int lightmap, int material, float scaleS, float scaleT, msurface_t* surf, qbool has_fb_texture, qbool has_luma_texture)
-{ (void)mod; (void)vbo_buffer_; (void)position; (void)source; (void)lightmap; (void)material; (void)scaleS; (void)scaleT; (void)surf; (void)has_fb_texture; (void)has_luma_texture; return 0; }
 static void VK_Stub_ClearRenderingSurface(qbool clear_color) { (void)clear_color; }
 static void VK_Stub_DrawWaterSurfaces(void) {}
 static void VK_Stub_ScreenDrawStart(void) {}
@@ -431,7 +822,7 @@ void VK_FillRendererAPI(void)
 
 	// Sky surfaces
 	renderer.DrawSky = VK_Stub_DrawSky;
-	renderer.DrawWorld = VK_Stub_DrawWorld;
+	renderer.DrawWorld = VK_DrawWorld;
 
 	// Entities
 	renderer.DrawAliasFrame = VK_Stub_DrawAliasFrame;
@@ -441,6 +832,8 @@ void VK_FillRendererAPI(void)
 	renderer.DrawAlias3ModelPowerupShell = VK_Stub_DrawAlias3ModelPowerupShell;
 	renderer.DrawSpriteModel = VK_Stub_DrawSpriteModel;
 	renderer.DrawSimpleItem = VK_Stub_DrawSimpleItem;
+	renderer.DrawBrushModel = VK_DrawBrushModel;
+	renderer.BrushModelCopyVertToBuffer = VK_BrushModelCopyVertToBuffer;
 
 	// Particles
 	renderer.DrawClassicParticles = VK_Stub_DrawClassicParticles;
@@ -463,8 +856,6 @@ void VK_FillRendererAPI(void)
 	// Rendering loop
 	renderer.SetupGL = VK_Stub_SetupGL;
 	renderer.ChainBrushModelSurfaces = VK_Stub_ChainBrushModelSurfaces;
-	renderer.DrawBrushModel = VK_Stub_DrawBrushModel;
-	renderer.BrushModelCopyVertToBuffer = VK_Stub_BrushModelCopyVertToBuffer;
 	renderer.ClearRenderingSurface = VK_Stub_ClearRenderingSurface;
 	renderer.DrawWaterSurfaces = VK_Stub_DrawWaterSurfaces;
 	renderer.ScreenDrawStart = VK_Stub_ScreenDrawStart;

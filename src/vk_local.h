@@ -101,6 +101,20 @@ typedef struct vk_options_s {
 	VkDeviceMemory hudVertexMemory;
 	void* hudVertexMapped;
 
+	/* 3D world pipeline + per-frame vertex staging buffer (WIP) */
+	VkPipeline worldPipeline;
+	VkPipelineLayout worldPipelineLayout;
+	VkBuffer worldVertexBuffer;
+	VkDeviceMemory worldVertexMemory;
+	void* worldVertexMapped;
+	VkDeviceSize worldVertexCapacity;
+
+	/* Depth buffer (recreated with the swapchain) */
+	VkImage depthImage;
+	VkDeviceMemory depthMemory;
+	VkImageView depthImageView;
+	VkFormat depthFormat;
+
 	VkSemaphore hudAcquireSemaphore;
 
 	/* Implementation note: the 2D "image" draw path below is used for HUD
@@ -122,9 +136,17 @@ typedef struct vk_hud_draw_s {
 	uint32_t vertex_count;
 } vk_hud_draw_t;
 
+// 3D world vertex: world-space position + texture coordinates (checkerboard
+// debug shading for now; texture/lightmap sampling is not wired up yet)
+typedef struct vk_world_vertex_s {
+	float position[3];
+	float texcoord[2];
+} vk_world_vertex_t;
+
 extern uint32_t vk_hud_draw_count;
 extern vk_hud_draw_t vk_hud_draws[MAX_MULTI_IMAGE_BATCH];
 
+// vk_draw.c
 void VK_HudResetFrame(void);
 void VK_HudPushDraw(texture_ref texture);
 
@@ -154,6 +176,19 @@ void VK_TextureSetFiltering(texture_ref texture, texture_minification_id minific
 
 // vk_buffers.c
 void VK_InitialiseBufferHandling(api_buffers_t* api);
+VkBuffer VK_BufferHandle(r_buffer_id id);
+
+// vk_graphics_pipeline.c
+qbool VK_CreateGraphicsPipelines(void);
+qbool VK_CreateWorldPipeline(void);
+
+// vk_main.c
+qbool VK_Initialise(SDL_Window* window);
+void VK_Shutdown(r_shutdown_mode_t mode);
+void VK_Present(void);
+void VK_DrawWorld(void);
+void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics);
+qbool VK_CreateCommandBuffers(void);
 
 // vk_vao.c
 void VK_DeleteVAOs(void);
@@ -178,6 +213,8 @@ typedef enum {
 qbool VK_RenderPassCreate(vk_renderpass_id id);
 VkRenderPass VK_RenderPassGet(vk_renderpass_id id);
 void VK_RenderPassDelete(void);
+qbool VK_CreateDepthResources(void);
+void VK_DestroyDepthResources(void);
 
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);

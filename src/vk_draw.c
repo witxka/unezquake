@@ -215,7 +215,6 @@ void VK_HudPrepareImages(void)
 
 void VK_HudDrawImages(texture_ref texture, int start, int end)
 {
-	(void)start; (void)end;
 	VK_HudPushDraw(texture);
 }
 
