@@ -20,12 +20,21 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifndef EZQUAKE_VK_LOCAL_HEADER
 #define EZQUAKE_VK_LOCAL_HEADER
 
+#include "quakedef.h"
+#include "r_state.h"
+#include "glm_draw.h"
+#include "r_texture.h"
+
 #define EZ_VKFUNC_DECL_LOAD(instance, func) PFN_##func q##func = (PFN_##func)vkGetInstanceProcAddr(instance, #func)
 #define EZ_VKFUNC_LOAD(instance, func) q##func = (PFN_##func)vkGetInstanceProcAddr(instance, #func)
 
+// Used by the WIP vk_vao.c / vk_renderpass.c to zero-initialise Vulkan structs.
+#define VK_InitialiseStructure(x) memset(&(x), 0, sizeof(x))
+
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);
-void VK_Shutdown(void);
+void VK_Shutdown(r_shutdown_mode_t mode);
+void VK_PopulateConfig(void);
 
 // vk_instance.c
 qbool VK_CreateInstance(SDL_Window* window, VkInstance* instance);
@@ -73,15 +82,112 @@ typedef struct vk_options_s {
 		VkSwapchainKHR handle;
 		VkImage* images;
 		VkImageView* imageViews;
+		VkFramebuffer* framebuffers;
 		VkExtent2D imageSize;
 		int imageCount;
 	} swapChain;
+
+	VkCommandPool commandPool;
+	VkCommandBuffer* commandBuffers;
+
+	VkSampler hudSampler;
+	VkPipeline hudImagePipeline;
+	VkPipelineLayout hudImagePipelineLayout;
+	VkDescriptorPool hudDescriptorPool;
+	VkDescriptorSetLayout hudDescriptorSetLayout;
+	VkDescriptorSet hudDescriptorSet;
+
+	VkBuffer hudVertexBuffer;
+	VkDeviceMemory hudVertexMemory;
+	void* hudVertexMapped;
+
+	VkSemaphore hudAcquireSemaphore;
+
+	/* Implementation note: the 2D "image" draw path below is used for HUD
+	 * sprites/text/rectangles; the 3D world path (va_brushmodel etc.) is WIP. */
 } vk_options_t;
 
 extern vk_options_t vk_options;
 
+// 2D vertex: pos (transformed by the game's 2D matrix), texture coords, colour
+typedef struct vk_hud_vertex_s {
+	float pos[2];
+	float tex[2];
+	uint8_t colour[4];
+} vk_hud_vertex_t;
+
+typedef struct vk_hud_draw_s {
+	texture_ref texture;
+	uint32_t base_vertex;   /* first vertex in vk_options.hudVertexBuffer */
+	uint32_t vertex_count;
+} vk_hud_draw_t;
+
+extern uint32_t vk_hud_draw_count;
+extern vk_hud_draw_t vk_hud_draws[MAX_MULTI_IMAGE_BATCH];
+
+void VK_HudResetFrame(void);
+void VK_HudPushDraw(texture_ref texture);
+
+// vk_draw.c
+void VK_DrawImage(float x, float y, float width, float height, float tex_s, float tex_t, float tex_width, float tex_height, byte* color, int flags);
+void VK_DrawRectangle(float x, float y, float width, float height, byte* color);
+void VK_AdjustImages(int first, int last, float x_offset);
+
+// vk_md3.c
+void VK_DrawAlias3Model(entity_t* ent, qbool outline, qbool additive_pass);
+
+// vk_lightmaps.c
+void VK_UploadLightmap(int textureUnit, int lightmapnum);
+void VK_CreateLightmapTextures(void);
+void VK_BuildLightmap(int lightmapnum);
+
+// vk_texture.c
+void VK_TextureCreate2D(texture_ref* texture, int width, int height, const char* name, qbool is_lightmap);
+void VK_TexturesCreate(r_texture_type_id type, int count, texture_ref* texture);
+void VK_TextureDelete(texture_ref texture);
+qbool VK_TextureUnitBind(int unit, texture_ref texture);
+qbool VK_TextureIsUnitBound(int unit, texture_ref texture);
+void VK_TextureUnitMultiBind(int first_unit, int num_textures, texture_ref* textures);
+void VK_TextureMipmapGenerate(texture_ref texture);
+void VK_TextureWrapModeClamp(texture_ref tex);
+void VK_TextureSetFiltering(texture_ref texture, texture_minification_id minification_filter, texture_magnification_id magnification_filter);
+
+// vk_buffers.c
+void VK_InitialiseBufferHandling(api_buffers_t* api);
+
+// vk_vao.c
+void VK_DeleteVAOs(void);
+void VK_GenVertexArray(r_vao_id vao, const char* name);
+void VK_BindVertexArray(r_vao_id vao);
+qbool VK_VertexArrayCreated(r_vao_id vao);
+qbool VK_InitialiseVAOHandling(void);
+
+void VK_FillRendererAPI(void);
+
 void VK_PrintGfxInfo(void);
 
-#define VK_Initialise(x) { memset(&x, 0, sizeof(x)); }
+// vk_graphics_pipeline.c
+qbool VK_CreateGraphicsPipelines(void);
+
+// vk_renderpass.c
+typedef enum {
+	vk_renderpass_none,
+
+	vk_renderpass_count
+} vk_renderpass_id;
+qbool VK_RenderPassCreate(vk_renderpass_id id);
+VkRenderPass VK_RenderPassGet(vk_renderpass_id id);
+void VK_RenderPassDelete(void);
+
+// vk_main.c
+qbool VK_Initialise(SDL_Window* window);
+void VK_Shutdown(r_shutdown_mode_t mode);
+void VK_Present(void);
+qbool VK_CreateCommandBuffers(void);
+qbool VK_CreateFramebuffers(void);
+qbool VK_CreateSampler(void);
+
+// vk_texture.c
+VkImageView VK_TextureView(texture_ref texture);
 
 #endif

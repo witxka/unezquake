@@ -20,16 +20,38 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef RENDERER_OPTION_VULKAN
 
+#include "quakedef.h"
+#include "gl_model.h"
+
 void VK_CreateLightmapTextures(void)
 {
 }
 
 void VK_UploadLightmap(int textureUnit, int lightmapnum)
 {
-
+	(void)textureUnit; (void)lightmapnum;
 }
 
 void VK_BuildLightmap(int lightmapnum)
+{
+	(void)lightmapnum;
+}
+
+/* TODO: lightmap uploads, dynamic lightmaps (WIP) */
+void VK_Stub_LightmapFrameInit(void)
+{
+}
+
+void VK_Stub_RenderDynamicLightmaps(msurface_t* surf, qbool world)
+{
+	(void)surf; (void)world;
+}
+
+void VK_Stub_InvalidateLightmapTextures(void)
+{
+}
+
+void VK_Stub_LightmapShutdown(void)
 {
 }
 

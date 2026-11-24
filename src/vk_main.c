@@ -4,13 +4,12 @@ Copyright (C) 2018 ezQuake team
 This program is free software; you can redistribute it and/or
 modify it under the terms of the GNU General Public License
 as published by the Free Software Foundation; either version 2
-of the License, or (at your option) any later version.
+of the License, or (any later version).
 
 This program is distributed in the hope that it will be useful,
 but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
-
-See the GNU General Public License for more details.
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
 along with this program; if not, write to the Free Software
@@ -29,8 +28,185 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <SDL_vulkan.h>
 
 #include "vk_local.h"
+#include "r_renderer.h"
+#include "gl_framebuffer.h"
+#include "r_texture.h"
 
 vk_options_t vk_options;
+
+/* ------------------------------------------------------------------ */
+
+qbool VK_CreateCommandBuffers(void)
+{
+	VkCommandPoolCreateInfo poolInfo = { 0 };
+	VkCommandBufferAllocateInfo allocInfo = { 0 };
+	VkSemaphoreCreateInfo semInfo = { 0 };
+
+	if (vk_options.commandPool != VK_NULL_HANDLE) {
+		vkDestroyCommandPool(vk_options.logicalDevice, vk_options.commandPool, NULL);
+		vk_options.commandPool = VK_NULL_HANDLE;
+	}
+	Q_free(vk_options.commandBuffers);
+	vk_options.commandBuffers = NULL;
+
+	poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	poolInfo.queueFamilyIndex = VK_PhysicalDeviceGraphicsQueueFamilyIndex();
+	poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+	if (vkCreateCommandPool(vk_options.logicalDevice, &poolInfo, NULL, &vk_options.commandPool) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to create command pool\n");
+		return false;
+	}
+
+	vk_options.commandBuffers = Q_malloc(vk_options.swapChain.imageCount * sizeof(vk_options.commandBuffers[0]));
+	allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocInfo.commandPool = vk_options.commandPool;
+	allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocInfo.commandBufferCount = vk_options.swapChain.imageCount;
+	if (vkAllocateCommandBuffers(vk_options.logicalDevice, &allocInfo, vk_options.commandBuffers) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to allocate command buffers\n");
+		return false;
+	}
+
+	semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	if (vkCreateSemaphore(vk_options.logicalDevice, &semInfo, NULL, &vk_options.hudAcquireSemaphore) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to create acquire semaphore\n");
+		return false;
+	}
+
+	return true;
+}
+
+qbool VK_CreateFramebuffers(void)
+{
+	uint32_t i;
+	VkFramebufferCreateInfo fbInfo = { 0 };
+
+	if (vk_options.swapChain.imageCount == 0 || !VK_RenderPassGet(vk_renderpass_none)) {
+		return false;
+	}
+
+	Q_free(vk_options.swapChain.framebuffers);
+	vk_options.swapChain.framebuffers = Q_malloc(vk_options.swapChain.imageCount * sizeof(vk_options.swapChain.framebuffers[0]));
+
+	fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+	fbInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
+	fbInfo.attachmentCount = 1;
+	fbInfo.width = vk_options.swapChain.imageSize.width;
+	fbInfo.height = vk_options.swapChain.imageSize.height;
+	fbInfo.layers = 1;
+
+	for (i = 0; i < vk_options.swapChain.imageCount; ++i) {
+		fbInfo.pAttachments = &vk_options.swapChain.imageViews[i];
+		if (vkCreateFramebuffer(vk_options.logicalDevice, &fbInfo, NULL, &vk_options.swapChain.framebuffers[i]) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create framebuffer %u\n", i);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+void VK_Present(void)
+{
+	uint32_t imageIndex = 0;
+	uint32_t i;
+	VkRenderPassBeginInfo renderPassInfo = { 0 };
+	VkClearValue clearValue = { 0 };
+	VkSubmitInfo submitInfo = { 0 };
+	VkPresentInfoKHR presentInfo = { 0 };
+	VkPipelineStageFlags waitDstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	VkResult result;
+	VkCommandBuffer cmd;
+
+	if (vk_options.swapChain.handle == VK_NULL_HANDLE || !vk_options.commandBuffers || vk_options.swapChain.imageCount == 0) {
+		return;
+	}
+
+	result = vkAcquireNextImageKHR(vk_options.logicalDevice, vk_options.swapChain.handle, UINT64_MAX, vk_options.hudAcquireSemaphore, VK_NULL_HANDLE, &imageIndex);
+	if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+		/* WIP: swapchain recreation not implemented yet */
+		return;
+	}
+	if (result != VK_SUCCESS) {
+		return;
+	}
+
+	cmd = vk_options.commandBuffers[imageIndex];
+	vkResetCommandBuffer(cmd, 0);
+
+	{
+		VkCommandBufferBeginInfo beginInfo = { 0 };
+		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		vkBeginCommandBuffer(cmd, &beginInfo);
+	}
+
+	clearValue.color.float32[0] = 0.0f;
+	clearValue.color.float32[1] = 0.0f;
+	clearValue.color.float32[2] = 0.0f;
+	clearValue.color.float32[3] = 1.0f;
+
+	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
+	renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
+	renderPassInfo.renderArea.offset.x = 0;
+	renderPassInfo.renderArea.offset.y = 0;
+	renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
+	renderPassInfo.clearValueCount = 1;
+	renderPassInfo.pClearValues = &clearValue;
+
+	vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+	if (vk_hud_draw_count > 0 && vk_options.hudVertexBuffer != VK_NULL_HANDLE) {
+		VkDeviceSize vertexOffset = 0;
+
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipeline);
+		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.hudVertexBuffer, &vertexOffset);
+
+		for (i = 0; i < vk_hud_draw_count; ++i) {
+			VkDescriptorImageInfo imageInfo = { 0 };
+			VkWriteDescriptorSet writeDescriptorSet = { 0 };
+
+			imageInfo.sampler = vk_options.hudSampler;
+			imageInfo.imageView = VK_TextureView(vk_hud_draws[i].texture);
+			imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			if (!imageInfo.imageView) {
+				imageInfo.imageView = VK_TextureView(null_texture_reference);
+			}
+
+			writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writeDescriptorSet.dstSet = vk_options.hudDescriptorSet;
+			writeDescriptorSet.dstBinding = 0;
+			writeDescriptorSet.descriptorCount = 1;
+			writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			writeDescriptorSet.pImageInfo = &imageInfo;
+			vkUpdateDescriptorSets(vk_options.logicalDevice, 1, &writeDescriptorSet, 0, NULL);
+
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipelineLayout, 0, 1, &vk_options.hudDescriptorSet, 0, NULL);
+			vkCmdDraw(cmd, vk_hud_draws[i].vertex_count, 1, vk_hud_draws[i].base_vertex, 0);
+		}
+	}
+
+	vkCmdEndRenderPass(cmd);
+	vkEndCommandBuffer(cmd);
+
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &cmd;
+	submitInfo.waitSemaphoreCount = 1;
+	submitInfo.pWaitSemaphores = &vk_options.hudAcquireSemaphore;
+	submitInfo.pWaitDstStageMask = &waitDstStage;
+	vkQueueSubmit(vk_options.graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
+
+	presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+	presentInfo.swapchainCount = 1;
+	presentInfo.pSwapchains = &vk_options.swapChain.handle;
+	presentInfo.pImageIndices = &imageIndex;
+	vkQueuePresentKHR(vk_options.presentQueue, &presentInfo);
+
+	VK_HudResetFrame();
+}
+
+/* ------------------------------------------------------------------ */
 
 qbool VK_Initialise(SDL_Window* window)
 {
@@ -41,24 +217,49 @@ qbool VK_Initialise(SDL_Window* window)
 	}
 
 	if (!VK_CreateWindowSurface(window, vk_options.instance, &vk_options.surface)) {
-		VK_Shutdown();
+		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
 
 	if (!VK_SelectPhysicalDevice(vk_options.instance, vk_options.surface)) {
-		VK_Shutdown();
+		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
 
 	if (!VK_CreateLogicalDevice(vk_options.instance)) {
-		VK_Shutdown();
+		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
 
 	if (!VK_CreateSwapChain(window, vk_options.instance, vk_options.surface)) {
-		VK_Shutdown();
+		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
+
+	if (!VK_RenderPassCreate(vk_renderpass_none)) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
+	if (!VK_CreateFramebuffers()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
+	if (!VK_CreateGraphicsPipelines()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
+	if (!VK_CreateCommandBuffers()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
+	VK_InitialiseBufferHandling(&buffers);
+	VK_InitialiseVAOHandling();
+
+	VK_FillRendererAPI();
 
 	Con_Printf("Vulkan initialised successfully\n");
 	return true;
@@ -68,6 +269,50 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 {
 	if (mode != r_shutdown_reload) {
 		VK_DestroySwapChain();
+
+		if (vk_options.hudImagePipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.hudImagePipeline, NULL);
+			vk_options.hudImagePipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.hudImagePipelineLayout) {
+			vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.hudImagePipelineLayout, NULL);
+			vk_options.hudImagePipelineLayout = VK_NULL_HANDLE;
+		}
+		if (vk_options.hudDescriptorSetLayout) {
+			vkDestroyDescriptorSetLayout(vk_options.logicalDevice, vk_options.hudDescriptorSetLayout, NULL);
+			vk_options.hudDescriptorSetLayout = VK_NULL_HANDLE;
+		}
+		if (vk_options.hudDescriptorPool) {
+			vkDestroyDescriptorPool(vk_options.logicalDevice, vk_options.hudDescriptorPool, NULL);
+			vk_options.hudDescriptorPool = VK_NULL_HANDLE;
+		}
+		if (vk_options.hudSampler) {
+			vkDestroySampler(vk_options.logicalDevice, vk_options.hudSampler, NULL);
+			vk_options.hudSampler = VK_NULL_HANDLE;
+		}
+
+		if (vk_options.hudVertexMapped && vk_options.hudVertexMemory) {
+			vkUnmapMemory(vk_options.logicalDevice, vk_options.hudVertexMemory);
+		}
+		vk_options.hudVertexMapped = NULL;
+		if (vk_options.hudVertexBuffer) {
+			vkDestroyBuffer(vk_options.logicalDevice, vk_options.hudVertexBuffer, NULL);
+			vk_options.hudVertexBuffer = VK_NULL_HANDLE;
+		}
+		if (vk_options.hudVertexMemory) {
+			vkFreeMemory(vk_options.logicalDevice, vk_options.hudVertexMemory, NULL);
+			vk_options.hudVertexMemory = VK_NULL_HANDLE;
+		}
+
+		if (vk_options.commandPool) {
+			vkDestroyCommandPool(vk_options.logicalDevice, vk_options.commandPool, NULL);
+			vk_options.commandPool = VK_NULL_HANDLE;
+		}
+		Q_free(vk_options.commandBuffers);
+		if (vk_options.hudAcquireSemaphore) {
+			vkDestroySemaphore(vk_options.logicalDevice, vk_options.hudAcquireSemaphore, NULL);
+			vk_options.hudAcquireSemaphore = VK_NULL_HANDLE;
+		}
 
 		VK_RenderPassDelete();
 
@@ -80,11 +325,211 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		memset(&vk_options, 0, sizeof(vk_options));
 	}
 
-	// FIXME
+	VK_PopulateConfig();
 }
 
 void VK_PopulateConfig(void)
 {
 }
 
-#endif
+/* ------------------------------------------------------------------ */
+/* WIP stubs for the 3D world / post-processing paths (2D image path is
+ * implemented in vk_draw.c, textures in vk_texture.c). */
+
+static const char* VK_Stub_DescriptiveString(void) { return "vulkan (WIP 2D path)"; }
+static void VK_Stub_CvarForceRecompile(cvar_t* cvar) { (void)cvar; }
+static void VK_Stub_Viewport(int x, int y, int width, int height) { (void)x; (void)y; (void)width; (void)height; }
+static void VK_Stub_InvalidateViewport(void) {}
+static void VK_Stub_ApplyRenderingState(r_state_id state) { (void)state; }
+static void VK_Stub_PrepareModelRendering(qbool vid_restart) { (void)vid_restart; }
+static void VK_Stub_PrepareAliasModel(model_t* model, aliashdr_t* hdr) { (void)model; (void)hdr; }
+static void VK_Stub_DrawSky(void) {}
+static void VK_Stub_DrawWorld(void) {}
+static void VK_Stub_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose2, texture_ref texture, texture_ref fb_texture, qbool outline, int effects, int render_effects, float lerpfrac)
+{ (void)ent; (void)model; (void)pose1; (void)pose2; (void)texture; (void)fb_texture; (void)outline; (void)effects; (void)render_effects; (void)lerpfrac; }
+static void VK_Stub_DrawAliasModelShadow(entity_t* ent) { (void)ent; }
+static void VK_Stub_DrawAliasModelPowerupShell(entity_t* ent) { (void)ent; }
+static void VK_Stub_DrawAlias3ModelPowerupShell(entity_t* ent) { (void)ent; }
+static void VK_Stub_DrawSpriteModel(entity_t* ent) { (void)ent; }
+static void VK_Stub_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec3_t up, vec3_t right)
+{ (void)model; (void)skin; (void)origin; (void)scale; (void)up; (void)right; }
+static void VK_Stub_DrawClassicParticles(int cluster) { (void)cluster; }
+static void VK_Stub_DrawDisc(void) {}
+static void VK_Stub_SetupGL(void) {}
+static void VK_Stub_ChainBrushModelSurfaces(model_t* model, entity_t* ent) { (void)model; (void)ent; }
+static void VK_Stub_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics) { (void)ent; (void)polygonOffset; (void)caustics; }
+static int VK_Stub_BrushModelCopyVertToBuffer(model_t* mod, void* vbo_buffer_, int position, float* source, int lightmap, int material, float scaleS, float scaleT, msurface_t* surf, qbool has_fb_texture, qbool has_luma_texture)
+{ (void)mod; (void)vbo_buffer_; (void)position; (void)source; (void)lightmap; (void)material; (void)scaleS; (void)scaleT; (void)surf; (void)has_fb_texture; (void)has_luma_texture; return 0; }
+static void VK_Stub_ClearRenderingSurface(qbool clear_color) { (void)clear_color; }
+static void VK_Stub_DrawWaterSurfaces(void) {}
+static void VK_Stub_ScreenDrawStart(void) {}
+static void VK_Stub_EnsureFinished(void) {}
+static void VK_Stub_Begin2DRendering(void) {}
+static qbool VK_Stub_IsFramebufferEnabled3D(void) { return false; }
+static void VK_Stub_RenderView(void) {}
+static void VK_Stub_PreRenderView(void) {}
+static void VK_Stub_PostProcessScreen(void) {}
+static void VK_Stub_BrightenScreen(void) {}
+static void VK_Stub_PolyBlend(float v_blend[4]) { (void)v_blend; }
+static void VK_Stub_TimeRefresh(void) {}
+static void VK_Stub_Screenshot(byte* buffer, size_t size) { (void)buffer; (void)size; }
+static size_t VK_Stub_ScreenshotWidth(void) { return 0; }
+static size_t VK_Stub_ScreenshotHeight(void) { return 0; }
+static void VK_Stub_TextureInitialiseState(void) {}
+static void VK_Stub_TextureLabelSet(texture_ref texnum, const char* identifier) { (void)texnum; (void)identifier; }
+static void VK_Stub_TextureGet(texture_ref tex, int buffer_size, byte* buffer, int bpp) { (void)tex; (void)buffer_size; (void)buffer; (void)bpp; }
+static void VK_Stub_TextureCompressionSet(qbool enabled) { (void)enabled; }
+static void VK_Stub_TextureReplaceSubImageRGBA(texture_ref ref, int offsetx, int offsety, int width, int height, byte* buffer)
+{ (void)ref; (void)offsetx; (void)offsety; (void)width; (void)height; (void)buffer; }
+static void VK_Stub_TextureSetAnisotropy(texture_ref texture, int anisotropy) { (void)texture; (void)anisotropy; }
+static void VK_Stub_TextureLoadCubemapFace(texture_ref cubemap, r_cubemap_direction_id direction, const byte* data, int width, int height)
+{ (void)cubemap; (void)direction; (void)data; (void)width; (void)height; }
+static void VK_Stub_BindVertexArrayElementBuffer(r_vao_id vao, r_buffer_id ref) { (void)vao; (void)ref; }
+static void VK_Stub_Prepare3DSprites(void) {}
+static void VK_Stub_Draw3DSprites(void) {}
+static void VK_Stub_Draw3DSpritesInline(void) {}
+static qbool VK_Stub_SceneTrisSupported(void) { return false; }
+static void VK_Stub_DrawSceneTrisInline(void) {}
+static void VK_Stub_RenderFramebuffers(void) {}
+static qbool VK_Stub_FramebufferCreate(framebuffer_id id, int width, int height) { (void)id; (void)width; (void)height; return true; }
+static void VK_Stub_LightmapFrameInit(void)
+{
+}
+
+static void VK_Stub_RenderDynamicLightmaps(msurface_t* surf, qbool world)
+{
+	(void)surf; (void)world;
+}
+
+static void VK_Stub_InvalidateLightmapTextures(void)
+{
+}
+
+static void VK_Stub_LightmapShutdown(void)
+{
+}
+
+static void VK_Stub_ProgramsInitialise(void) {}
+static void VK_Stub_ProgramsShutdown(qbool restarting) { (void)restarting; }
+
+/* ------------------------------------------------------------------ */
+
+void VK_FillRendererAPI(void)
+{
+	// Meta
+	renderer.Shutdown = VK_Shutdown;
+	renderer.DescriptiveString = VK_Stub_DescriptiveString;
+	renderer.PrintGfxInfo = VK_PrintGfxInfo;
+
+	// Config/State
+	renderer.Viewport = VK_Stub_Viewport;
+	renderer.InvalidateViewport = VK_Stub_InvalidateViewport;
+	renderer.ApplyRenderingState = VK_Stub_ApplyRenderingState;
+	renderer.PrepareModelRendering = VK_Stub_PrepareModelRendering;
+	renderer.PrepareAliasModel = VK_Stub_PrepareAliasModel;
+	renderer.CvarForceRecompile = VK_Stub_CvarForceRecompile;
+
+	// Sky surfaces
+	renderer.DrawSky = VK_Stub_DrawSky;
+	renderer.DrawWorld = VK_Stub_DrawWorld;
+
+	// Entities
+	renderer.DrawAliasFrame = VK_Stub_DrawAliasFrame;
+	renderer.DrawAlias3Model = VK_DrawAlias3Model;
+	renderer.DrawAliasModelShadow = VK_Stub_DrawAliasModelShadow;
+	renderer.DrawAliasModelPowerupShell = VK_Stub_DrawAliasModelPowerupShell;
+	renderer.DrawAlias3ModelPowerupShell = VK_Stub_DrawAlias3ModelPowerupShell;
+	renderer.DrawSpriteModel = VK_Stub_DrawSpriteModel;
+	renderer.DrawSimpleItem = VK_Stub_DrawSimpleItem;
+
+	// Particles
+	renderer.DrawClassicParticles = VK_Stub_DrawClassicParticles;
+
+	// HUD
+	renderer.DrawImage = VK_DrawImage;
+	renderer.DrawRectangle = VK_DrawRectangle;
+	renderer.AdjustImages = VK_AdjustImages;
+	renderer.DrawDisc = VK_Stub_DrawDisc;
+
+	// Lightmaps
+	renderer.UploadLightmap = VK_UploadLightmap;
+	renderer.LightmapFrameInit = VK_Stub_LightmapFrameInit;
+	renderer.RenderDynamicLightmaps = VK_Stub_RenderDynamicLightmaps;
+	renderer.CreateLightmapTextures = VK_CreateLightmapTextures;
+	renderer.BuildLightmap = VK_BuildLightmap;
+	renderer.InvalidateLightmapTextures = VK_Stub_InvalidateLightmapTextures;
+	renderer.LightmapShutdown = VK_Stub_LightmapShutdown;
+
+	// Rendering loop
+	renderer.SetupGL = VK_Stub_SetupGL;
+	renderer.ChainBrushModelSurfaces = VK_Stub_ChainBrushModelSurfaces;
+	renderer.DrawBrushModel = VK_Stub_DrawBrushModel;
+	renderer.BrushModelCopyVertToBuffer = VK_Stub_BrushModelCopyVertToBuffer;
+	renderer.ClearRenderingSurface = VK_Stub_ClearRenderingSurface;
+	renderer.DrawWaterSurfaces = VK_Stub_DrawWaterSurfaces;
+	renderer.ScreenDrawStart = VK_Stub_ScreenDrawStart;
+	renderer.EnsureFinished = VK_Stub_EnsureFinished;
+	renderer.Begin2DRendering = VK_Stub_Begin2DRendering;
+	renderer.IsFramebufferEnabled3D = VK_Stub_IsFramebufferEnabled3D;
+
+	// Post-processing (scene)
+	renderer.RenderView = VK_Stub_RenderView;
+	renderer.PreRenderView = VK_Stub_PreRenderView;
+
+	// Post-processing (screen)
+	renderer.PostProcessScreen = VK_Stub_PostProcessScreen;
+	renderer.BrightenScreen = VK_Stub_BrightenScreen;
+	renderer.PolyBlend = VK_Stub_PolyBlend;
+
+	// Performance
+	renderer.TimeRefresh = VK_Stub_TimeRefresh;
+
+	// Misc
+	renderer.Screenshot = VK_Stub_Screenshot;
+	renderer.ScreenshotWidth = VK_Stub_ScreenshotWidth;
+	renderer.ScreenshotHeight = VK_Stub_ScreenshotHeight;
+
+	// Textures
+	renderer.TextureInitialiseState = VK_Stub_TextureInitialiseState;
+	renderer.TextureDelete = VK_TextureDelete;
+	renderer.TextureMipmapGenerate = VK_TextureMipmapGenerate;
+	renderer.TextureWrapModeClamp = VK_TextureWrapModeClamp;
+	renderer.TextureLabelSet = VK_Stub_TextureLabelSet;
+	renderer.TextureUnitBind = VK_TextureUnitBind;
+	renderer.TextureIsUnitBound = VK_TextureIsUnitBound;
+	renderer.TextureUnitMultiBind = VK_TextureUnitMultiBind;
+	renderer.TextureGet = VK_Stub_TextureGet;
+	renderer.TextureCompressionSet = VK_Stub_TextureCompressionSet;
+	renderer.TextureCreate2D = VK_TextureCreate2D;
+	renderer.TexturesCreate = VK_TexturesCreate;
+	renderer.TextureReplaceSubImageRGBA = VK_Stub_TextureReplaceSubImageRGBA;
+	renderer.TextureSetFiltering = VK_TextureSetFiltering;
+	renderer.TextureSetAnisotropy = VK_Stub_TextureSetAnisotropy;
+	renderer.TextureLoadCubemapFace = VK_Stub_TextureLoadCubemapFace;
+
+	// VAOs
+	renderer.DeleteVAOs = VK_DeleteVAOs;
+	renderer.GenVertexArray = VK_GenVertexArray;
+	renderer.BindVertexArray = VK_BindVertexArray;
+	renderer.BindVertexArrayElementBuffer = VK_Stub_BindVertexArrayElementBuffer;
+	renderer.VertexArrayCreated = VK_VertexArrayCreated;
+
+	// Sprites
+	renderer.Prepare3DSprites = VK_Stub_Prepare3DSprites;
+	renderer.Draw3DSprites = VK_Stub_Draw3DSprites;
+	renderer.Draw3DSpritesInline = VK_Stub_Draw3DSpritesInline;
+
+	// Scene triangles
+	renderer.SceneTrisSupported = VK_Stub_SceneTrisSupported;
+	renderer.DrawSceneTrisInline = VK_Stub_DrawSceneTrisInline;
+
+	// Framebuffers
+	renderer.RenderFramebuffers = VK_Stub_RenderFramebuffers;
+	renderer.FramebufferCreate = VK_Stub_FramebufferCreate;
+
+	// Programs
+	renderer.ProgramsInitialise = VK_Stub_ProgramsInitialise;
+	renderer.ProgramsShutdown = VK_Stub_ProgramsShutdown;
+}
+
+#endif // #ifdef RENDERER_OPTION_VULKAN

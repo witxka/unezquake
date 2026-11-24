@@ -51,6 +51,10 @@
 #include "textencoding.h"
 
 #include "r_local.h"
+#ifdef RENDERER_OPTION_VULKAN
+#include <vulkan/vulkan.h>
+#include "vk_local.h"
+#endif
 #include "gl_framebuffer.h"
 #include "r_texture.h"
 #include "qmb_particles.h"
@@ -81,7 +85,11 @@ static cvar_t in_ignore_deadkeys = { "in_ignore_deadkeys", "1", CVAR_SILENT };
 #define	WINDOW_CLASS_NAME	"ezQuake"
 
 #define VID_RENDERER_MIN 0
+#if defined(RENDERER_OPTION_VULKAN)
+#define VID_RENDERER_MAX 2
+#else
 #define VID_RENDERER_MAX 1
+#endif
 
 #define VID_MULTISAMPLED   1
 #define VID_ACCELERATED    2
@@ -1324,6 +1332,11 @@ void VID_Shutdown(qbool restart)
 	if (sdl_context)
 		R_Shutdown(restart ? r_shutdown_restart : r_shutdown_full);
 
+#ifdef RENDERER_OPTION_VULKAN
+	if (R_UseVulkan())
+		VK_Shutdown(restart ? r_shutdown_restart : r_shutdown_full);
+#endif
+
 	if (sdl_context) {
 		SDL_GL_DeleteContext(sdl_context);
 		sdl_context = NULL;
@@ -1615,7 +1628,16 @@ static SDL_GLContext VID_SDL_GL_SetupContextAttributes(void)
 #endif
 #ifdef RENDERER_OPTION_VULKAN
 	if (R_UseVulkan()) {
-		//return VK_SDL_CreateContext(sdl_window);
+		if (VK_Initialise(sdl_window)) {
+			return NULL;
+		}
+		/* Vulkan initialisation failed: fall back to an OpenGL renderer. */
+#if defined(RENDERER_OPTION_CLASSIC_OPENGL)
+		Cvar_LatchedSetValue(&vid_renderer, 0);
+#elif defined(RENDERER_OPTION_MODERN_OPENGL)
+		Cvar_LatchedSetValue(&vid_renderer, 1);
+#endif
+		return NULL;
 	}
 #endif
 
@@ -1738,6 +1760,16 @@ static void VID_SDL_Init(void)
 	VID_SDL_InitSubSystem();
 
 	flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_SHOWN;
+#ifdef EZ_MULTIPLE_RENDERERS
+	/* SDL_Vulkan_GetInstanceExtensions() only returns extensions for
+	 * windows created with the Vulkan flag; select it for the Vulkan
+	 * renderer (vid_renderer 2).  SDL rejects the combination with
+	 * SDL_WINDOW_OPENGL, so drop the OpenGL flag for that case. */
+	if (vid_renderer.integer == 2) {
+		flags |= SDL_WINDOW_VULKAN;
+		flags &= ~SDL_WINDOW_OPENGL;
+	}
+#endif
 	// MEAG: deliberately not specifying SDL_WINDOW_ALLOW_HIGHDPI as in our current workflow, it
 	//          breaks retina devices (we ask for display resolution and get told lower value)
 	//       Understand this is meant to be helped by NSHighResolutionCapable in Info.plist, but
@@ -1846,6 +1878,10 @@ static void VID_SDL_Init(void)
 					sdl_context = VID_SDL_GL_SetupContextAttributes();
 
 					if (!sdl_context) {
+						/* Vulkan has no GL context; it is initialised by
+						 * VID_SDL_GL_SetupContextAttributes(). */
+						if (R_UseVulkan())
+							break;
 						VID_DestroySDLWindow(sdl_window);
 						sdl_window = NULL;
 					}
@@ -1878,7 +1914,9 @@ static void VID_SDL_Init(void)
 			Com_Printf("WARNING: MSAA request failed - disabled\n");
 		}
 
-		if (!(vid_options[i] & VID_DEPTHBUFFER24) && r_24bit_depth.integer) {
+		/* Depth is a GL concept; the Vulkan renderer has no GL depth buffer
+		 * to fail, so don't warn for it. */
+		if (!R_UseVulkan() && !(vid_options[i] & VID_DEPTHBUFFER24) && r_24bit_depth.integer) {
 			Cvar_AutoSetInt(&r_24bit_depth, 0);
 			Com_Printf("WARNING: 24-bit depth buffer request failed\n");
 		}
@@ -1928,6 +1966,12 @@ static void VID_SDL_Init(void)
 
 static void VID_SwapBuffers (void)
 {
+#ifdef RENDERER_OPTION_VULKAN
+	if (R_UseVulkan()) {
+		VK_Present();
+		return;
+	}
+#endif
 #ifdef _WIN32
 	if (CL_SessionIsWorker()) {
 		Session_WinSwapBuffers();

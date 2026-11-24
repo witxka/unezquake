@@ -55,7 +55,7 @@ extern struct mleaf_s* r_oldviewleaf2;	// 2 is for watervis hack
 #undef EZ_MULTIPLE_RENDERERS
 #endif
 
-#if defined(RENDERER_OPTION_CLASSIC_OPENGL) && defined(RENDERER_OPTION_MODERN_OPENGL)
+#if (defined(RENDERER_OPTION_CLASSIC_OPENGL) && defined(RENDERER_OPTION_MODERN_OPENGL)) || defined(RENDERER_OPTION_VULKAN)
 #define EZ_MULTIPLE_RENDERERS
 
 extern cvar_t vid_renderer;

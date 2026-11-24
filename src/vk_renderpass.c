@@ -17,8 +17,8 @@ along with this program; if not, write to the Free Software
 Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
-// vk_vao.c
-// - Vulkan VAO-equivalent functions
+// vk_renderpass.c
+// - Vulkan render pass creation
 
 #ifdef RENDERER_OPTION_VULKAN
 
@@ -27,12 +27,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_state.h"
 
 #include "vk_local.h"
-
-typedef enum {
-	vk_renderpass_none,
-
-	vk_renderpass_count
-} vk_renderpass_id;
 
 static VkRenderPass renderPasses[vk_renderpass_count];
 
@@ -80,15 +74,25 @@ qbool VK_RenderPassCreate(vk_renderpass_id id)
 	return true;
 }
 
-void VK_RenderPassDelete(vk_renderpass_id id)
+void VK_RenderPassDelete(void)
 {
 	int i;
 
 	for (i = 0; i < vk_renderpass_count; ++i) {
 		if (renderPasses[i]) {
 			vkDestroyRenderPass(vk_options.logicalDevice, renderPasses[i], NULL);
+			renderPasses[i] = VK_NULL_HANDLE;
 		}
 	}
+}
+
+VkRenderPass VK_RenderPassGet(vk_renderpass_id id)
+{
+	if (id < 0 || id >= vk_renderpass_count) {
+		return VK_NULL_HANDLE;
+	}
+
+	return renderPasses[id];
 }
 
 #endif // RENDERER_OPTION_VULKAN

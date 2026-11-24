@@ -152,6 +152,12 @@ void R_ClearModelTextureData(void)
 
 qbool R_TextureValid(texture_ref ref)
 {
+#ifdef RENDERER_OPTION_VULKAN
+	if (R_UseVulkan()) {
+		/* Vulkan textures are tracked via the game-side texture slots. */
+		return ref.index && ref.index < numgltextures;
+	}
+#endif
 	return ref.index && ref.index < numgltextures && gltextures[ref.index].texnum;
 }
 
@@ -471,6 +477,10 @@ gltexture_t* R_TextureAllocateSlot(r_texture_type_id type, const char* identifie
 	if (bpp == 4 && fs_netpath[0]) {
 		glt->pathname = Q_strdup(fs_netpath);
 	}
+
+	/* WIP: texture creation for the Vulkan renderer (renderer.TextureCreate2D
+	 * is wired in VK_TextureCreate2D); pixel uploads are not implemented
+	 * yet (VK_TextureReplaceSubImageRGBA). */
 
 	// Allocate storage
 	if (!glt->storage_allocated && !glt->is_array) {

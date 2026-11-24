@@ -24,6 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define _GNU_SOURCE
 #endif
 #include "quakedef.h"
+#include "r_local.h"
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include "cl_session.h"
@@ -719,7 +720,16 @@ SDL_Window *CL_SessionCreateWindow(void)
 	/* Every engine presents to the original top-level drawable. Child windows
 	 * can be composited at a different cadence even when their swap FPS is high.
 	 * SDL's foreign-window wrapper never destroys the owner's native window. */
-	SDL_SetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, "1");
+	SDL_SetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_OPENGL, R_UseVulkan() ? "0" : "1");
+#ifdef EZ_MULTIPLE_RENDERERS
+	/* Windows created with SDL_CreateWindowFrom() are not Vulkan windows
+	 * unless this hint is set; SDL_Vulkan_GetInstanceExtensions() fails
+	 * for them otherwise (vulkan: "The specified window isn't a Vulkan
+	 * window").  SDL rejects a foreign window with both the OpenGL and
+	 * Vulkan hints set ("Vulkan and OpenGL not supported on same
+	 * window"), so drop the OpenGL hint for the Vulkan renderer. */
+	SDL_SetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_VULKAN, R_UseVulkan() ? "1" : "0");
+#endif
 	return SDL_CreateWindowFrom((void *)parent_window);
 #endif
 }

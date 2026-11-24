@@ -21,6 +21,7 @@ endif()
 option(USE_SYSTEM_LIBS          "Use system libraries instead of VCPKG"       ON)
 option(RENDERER_MODERN_OPENGL   "Enable modern OpenGL renderer"               ON)
 option(RENDERER_CLASSIC_OPENGL  "Enable classic OpenGL renderer"              ON)
+option(RENDERER_VULKAN          "Enable the Vulkan renderer"                   OFF)
 option(DEBUG_MEMORY_ALLOCATIONS "Enable debug prints for memory allocations" OFF)
 option(ENABLE_SANDBOX           "Enables application sandboxing (macOS)"      ON)
 option(ENABLE_LTO               "Enable Link Time Optimization"               ON)
@@ -53,6 +54,24 @@ endif()
 
 if(ENABLE_LTO)
     message("-- Link Time Optimization: Enabled")
+endif()
+
+# ---------------------------------------------------------------------------
+# Architecture-tuned compilation (x86-64, non-MSVC)
+#
+# -march=native tells the compiler to target the machine the game is built
+# on.  On the current host that is the AMD Ryzen 7 9850X3D generation, so
+# the compiler enables its instruction sets (SSE4.1/4.2, AVX2, AVX-512)
+# and Zen-specific tuning; on other hosts it detects their chip instead.
+# Guarded by a compiler-flag check so non-x86 builds stay portable.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    check_c_compiler_flag("-march=native" HAVE_MARCH_NATIVE)
+    if(HAVE_MARCH_NATIVE)
+        add_compile_options(
+                $<$<COMPILE_LANGUAGE:C>:-march=native>
+                $<$<COMPILE_LANGUAGE:CXX>:-march=native>
+        )
+    endif()
 endif()
 
 # MSVC is also set for clang-cl, which takes MSVC-style flags
@@ -144,6 +163,9 @@ if(NOT OpenGL_GL_PREFERENCE)
     set(OpenGL_GL_PREFERENCE LEGACY)
 endif()
 find_package(OpenGL REQUIRED)
+if(RENDERER_VULKAN)
+    find_package(Vulkan REQUIRED)
+endif()
 find_package(Threads REQUIRED)
 
 # Args: target name, pkg-config name, vcpkg package name, vcpkg target name, extra args
@@ -465,6 +487,69 @@ if(RENDERER_CLASSIC_OPENGL)
     )
     source_group(TREE ${SOURCE_DIR} PREFIX "Source Files/classic_opengl" FILES ${classic_opengl})
     source_group(TREE ${SOURCE_DIR} PREFIX "Header Files/classic_opengl" FILES ${classic_opengl_headers})
+endif()
+
+if(RENDERER_VULKAN)
+    set(vulkan_renderer_headers
+            ${SOURCE_DIR}/vk_local.h
+    )
+    set(vulkan_renderer
+            ${SOURCE_DIR}/vk_blending.c
+            ${SOURCE_DIR}/vk_buffers.c
+            ${SOURCE_DIR}/vk_debug.c
+            ${SOURCE_DIR}/vk_draw.c
+            ${SOURCE_DIR}/vk_graphics_pipeline.c
+            ${SOURCE_DIR}/vk_instance.c
+            ${SOURCE_DIR}/vk_lightmaps.c
+            ${SOURCE_DIR}/vk_main.c
+            ${SOURCE_DIR}/vk_md3.c
+            ${SOURCE_DIR}/vk_misc.c
+            ${SOURCE_DIR}/vk_physical_devices.c
+            ${SOURCE_DIR}/vk_renderpass.c
+            ${SOURCE_DIR}/vk_sdl.c
+            ${SOURCE_DIR}/vk_swapchain.c
+            ${SOURCE_DIR}/vk_texture.c
+            ${SOURCE_DIR}/vk_vao.c
+            ${SOURCE_DIR}/vk_window_surface.c
+            ${vulkan_renderer_headers}
+    )
+    source_group(TREE ${SOURCE_DIR} PREFIX "Source Files/vulkan" FILES ${vulkan_renderer})
+    source_group(TREE ${SOURCE_DIR} PREFIX "Header Files/vulkan" FILES ${vulkan_renderer_headers})
+
+    # Vulkan shaders: compile the embedded GLSL sources to SPIR-V with
+    # glslangValidator at build time and embed the SPIR-V binaries.
+    set(VULKAN_GLSL_DIR ${SOURCE_DIR}/glsl/vulkan)
+    file(GLOB VULKAN_GLSL_SOURCES ${VULKAN_GLSL_DIR}/*.vert ${VULKAN_GLSL_DIR}/*.frag)
+    set(VULKAN_SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/vulkan_spirv)
+    file(MAKE_DIRECTORY ${VULKAN_SPIRV_DIR})
+
+    if(NOT Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+        find_program(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE NAMES glslangValidator glslang)
+    endif()
+    if(NOT Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
+        message(FATAL_ERROR "RENDERER_VULKAN requires glslangValidator (Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)")
+    endif()
+
+    set(vulkan_shaders_files)
+    foreach(vk_shader ${VULKAN_GLSL_SOURCES})
+        get_filename_component(vk_shader_name ${vk_shader} NAME)
+        set(vk_spv ${VULKAN_SPIRV_DIR}/${vk_shader_name}.spv)
+        set(vk_embed_c ${VULKAN_SPIRV_DIR}/${vk_shader_name}.spv.c)
+        add_custom_command(
+                OUTPUT ${vk_spv}
+                COMMAND ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE} -V -o ${vk_spv} ${vk_shader}
+                DEPENDS ${vk_shader}
+                COMMENT "Compiling Vulkan shader ${vk_shader_name}"
+                VERBATIM
+        )
+        add_custom_command(
+                OUTPUT ${vk_embed_c}
+                COMMAND ${CMAKE_COMMAND} -P ${PROJECT_SOURCE_DIR}/cmake/ResourceCompiler.cmake "${vk_spv}" "${vk_embed_c}"
+                DEPENDS ${vk_spv}
+        )
+        list(APPEND vulkan_shaders_files ${vk_embed_c})
+    endforeach()
+    source_group(TREE ${CMAKE_CURRENT_BINARY_DIR} PREFIX "Generated Sources" FILES ${vulkan_shaders_files})
 endif()
 
 set(common_opengl_headers
@@ -947,6 +1032,8 @@ add_executable(unezquake ${TARGET_TYPE}
         ${common_renderer}
         $<$<BOOL:${RENDERER_MODERN_OPENGL}>:${modern_opengl}>
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:${classic_opengl}>
+        $<$<BOOL:${RENDERER_VULKAN}>:${vulkan_renderer}>
+        $<$<BOOL:${RENDERER_VULKAN}>:${vulkan_shaders_files}>
 
         ${qwprot_headers}
 
@@ -977,6 +1064,7 @@ target_compile_definitions(unezquake PRIVATE
 
         $<$<BOOL:${RENDERER_MODERN_OPENGL}>:RENDERER_OPTION_MODERN_OPENGL>
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:RENDERER_OPTION_CLASSIC_OPENGL>
+        $<$<BOOL:${RENDERER_VULKAN}>:RENDERER_OPTION_VULKAN>
 
         $<$<BOOL:${ENABLE_DISCORD}>:WITH_DISCORD>
         $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Windows>>:DISCORD_WINDOWS>
@@ -1019,6 +1107,8 @@ target_link_libraries(unezquake PRIVATE
         Dep::SndFile
         Dep::PNG
         Dep::MiniZip
+
+        $<$<BOOL:${RENDERER_VULKAN}>:Vulkan::Vulkan>
 
         $<$<BOOL:${HAVE_FREETYPE}>:Dep::FreeType>
 

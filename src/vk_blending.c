@@ -101,6 +101,8 @@ void VK_BlendingConfigure(VkPipelineColorBlendStateCreateInfo* info, VkPipelineC
 			blending->dstColorBlendFactor = blending->dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 			blending->blendEnable = true;
 			break;
+		default:
+			break;
 	}
 }
 

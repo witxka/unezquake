@@ -102,15 +102,6 @@ void R_Initialise(void)
 		GLC_Initialise();
 	}
 #endif
-#ifdef RENDERER_OPTION_VULKAN
-	if (R_UseVulkan()) {
-		VK_Initialise();
-		VK_PopulateConfig();
-		VK_InitialiseVAOHandling();
-		VK_InitialiseBufferHandling(&buffers);
-		VK_InitialiseState();
-	}
-#endif
 	R_Hud_Initialise();
 }
 

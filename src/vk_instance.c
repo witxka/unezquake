@@ -95,14 +95,16 @@ qbool VK_CreateInstance(SDL_Window* window, VkInstance* instance)
 	createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	createInfo.pApplicationInfo = &appInfo;
 
+	Con_Printf("vulkan: instance create: window=%p flags=0x%x (VULKAN=0x%x)\n", (void*)window, window ? SDL_GetWindowFlags(window) : 0, (unsigned)SDL_WINDOW_VULKAN);
+
 	if (!SDL_Vulkan_GetInstanceExtensions(window, &extensionCount, NULL)) {
-		Con_Printf("vulkan:GetInstanceExtensions() failed\n");
+		Con_Printf("vulkan:GetInstanceExtensions() failed: %s\n", SDL_GetError());
 		return false;
 	}
 
 	extensionStrings = Q_malloc(sizeof(extensionStrings[0]) * (extensionCount + EZ_MAX_ADDITIONAL_EXTENSIONS));
 	if (!SDL_Vulkan_GetInstanceExtensions(window, &extensionCount, extensionStrings)) {
-		Con_Printf("vulkan:GetInstanceExtensions() failed\n");
+		Con_Printf("vulkan:GetInstanceExtensions() failed: %s\n", SDL_GetError());
 		return false;
 	}
 
@@ -117,7 +119,7 @@ qbool VK_CreateInstance(SDL_Window* window, VkInstance* instance)
 	createInfo.ppEnabledExtensionNames = extensionStrings;
 
 	result = vkCreateInstance(&createInfo, NULL, instance);
-	Q_free((void*)extensionStrings);
+	Q_free(extensionStrings);
 	if (result != VK_SUCCESS) {
 		*instance = NULL;
 		Con_Printf("vulkan:GetInstanceExtensions() failed\n");

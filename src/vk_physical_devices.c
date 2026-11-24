@@ -355,7 +355,8 @@ qbool VK_CreateLogicalDevice(VkInstance instance)
 	deviceInfo.queueCreateInfoCount = sizeof(queueInfos) / sizeof(queueInfos[0]);
 	deviceInfo.pEnabledFeatures = &deviceFeatures;
 
-	deviceInfo.enabledExtensionCount = 0;
+	deviceInfo.enabledExtensionCount = sizeof(requiredDeviceExtensions) / sizeof(requiredDeviceExtensions[0]);
+	deviceInfo.ppEnabledExtensionNames = requiredDeviceExtensions;
 	VK_AddDeviceValidationLayers(&deviceInfo);
 
 	vk_options.logicalDevice = VK_NULL_HANDLE;
