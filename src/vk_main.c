@@ -62,6 +62,61 @@ static size_t vk_world_draw_count;
 static size_t vk_world_draw_capacity;
 static float vk_world_mvp[16];
 
+typedef struct vk_brush_draw_s {
+	texture_ref texture;
+	uint32_t first_vertex;
+	uint32_t vertex_count;
+	float mvp[16];
+} vk_brush_draw_t;
+
+static vk_world_vertex_t* vk_brush_vertices;
+static size_t vk_brush_vertex_count;
+static size_t vk_brush_vertex_capacity;
+static vk_brush_draw_t* vk_brush_draws;
+static size_t vk_brush_draw_count;
+static size_t vk_brush_draw_capacity;
+
+static void VK_BrushEmitTriangle(const float* v0, const float* v1, const float* v2)
+{
+	vk_world_vertex_t* out;
+
+	if (vk_brush_vertex_count + 3 > vk_brush_vertex_capacity) {
+		size_t new_capacity = max(vk_brush_vertex_capacity * 2, 4096);
+		vk_brush_vertices = Q_realloc(vk_brush_vertices, new_capacity * sizeof(vk_brush_vertices[0]));
+		vk_brush_vertex_capacity = new_capacity;
+	}
+
+	out = vk_brush_vertices + vk_brush_vertex_count;
+	VectorCopy(v0, out[0].position);
+	VectorCopy(v1, out[1].position);
+	VectorCopy(v2, out[2].position);
+	out[0].texcoord[0] = v0[3]; out[0].texcoord[1] = v0[4];
+	out[1].texcoord[0] = v1[3]; out[1].texcoord[1] = v1[4];
+	out[2].texcoord[0] = v2[3]; out[2].texcoord[1] = v2[4];
+	vk_brush_vertex_count += 3;
+}
+
+static void VK_BrushAddDraw(texture_ref texture, size_t first_vertex, const float* mvp)
+{
+	vk_brush_draw_t* draw;
+
+	if (vk_brush_vertex_count == first_vertex) {
+		return;
+	}
+
+	if (vk_brush_draw_count + 1 > vk_brush_draw_capacity) {
+		size_t new_capacity = max(vk_brush_draw_capacity * 2, 256);
+		vk_brush_draws = Q_realloc(vk_brush_draws, new_capacity * sizeof(vk_brush_draws[0]));
+		vk_brush_draw_capacity = new_capacity;
+	}
+
+	draw = &vk_brush_draws[vk_brush_draw_count++];
+	draw->texture = texture;
+	draw->first_vertex = (uint32_t)first_vertex;
+	draw->vertex_count = (uint32_t)(vk_brush_vertex_count - first_vertex);
+	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
+}
+
 static void VK_WorldAddDraw(texture_ref texture, size_t first_vertex)
 {
 	vk_world_draw_t* draw;
@@ -121,6 +176,8 @@ void VK_DrawWorld(void)
 
 	vk_world_vertex_count = 0;
 	vk_world_draw_count = 0;
+	vk_brush_vertex_count = 0;
+	vk_brush_draw_count = 0;
 
 	if (!world || world->type != mod_brush) {
 		return;
@@ -157,8 +214,45 @@ void VK_DrawWorld(void)
 
 void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
 {
-	/* WIP: brush entities are not transformed/queued yet. */
-	(void)ent; (void)polygonOffset; (void)caustics;
+	model_t* model;
+	msurface_t* surf;
+	texture_t* tex;
+	float mvp[16];
+	int i;
+
+	(void)polygonOffset; (void)caustics;
+
+	if (!ent || !ent->model || ent->model->type != mod_brush || ent->model->nummodelsurfaces <= 0) {
+		return;
+	}
+	model = ent->model;
+
+	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), mvp);
+
+	for (i = 0; i < model->nummodelsurfaces; ++i) {
+		surf = model->surfaces + model->firstmodelsurface + i;
+		tex = surf->texinfo ? R_TextureAnimation(NULL, surf->texinfo->texture) : NULL;
+		size_t first_vertex = vk_brush_vertex_count;
+		glpoly_t* poly;
+
+		if (surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB)) {
+			continue;
+		}
+
+		/* Draw the model's surfaces like the world path, but per entity. */
+		for (poly = surf->polys; poly; poly = poly->next) {
+			int k;
+
+			for (k = 1; k + 1 < poly->numverts; ++k) {
+				VK_BrushEmitTriangle(poly->verts[0], poly->verts[k], poly->verts[k + 1]);
+			}
+		}
+
+		if (vk_brush_vertex_count == first_vertex) {
+			continue;
+		}
+		VK_BrushAddDraw(tex ? tex->gl_texturenum : null_texture_reference, first_vertex, mvp);
+	}
 }
 
 static qbool VK_WorldVertexBufferCreate(VkDeviceSize size)
@@ -240,12 +334,17 @@ static void VK_RecordWorldDraw(void)
 		return;
 	}
 
-	size = vk_world_vertex_count * sizeof(vk_world_vertices[0]);
+	size = (vk_world_vertex_count + vk_brush_vertex_count) * sizeof(vk_world_vertices[0]);
 	if (!VK_WorldVertexBufferEnsure(size)) {
 		return;
 	}
 
-	memcpy(vk_options.worldVertexMapped, vk_world_vertices, size);
+	memcpy(vk_options.worldVertexMapped, vk_world_vertices,
+		vk_world_vertex_count * sizeof(vk_world_vertices[0]));
+	if (vk_brush_vertex_count) {
+		memcpy((byte*)vk_options.worldVertexMapped + vk_world_vertex_count * sizeof(vk_world_vertices[0]),
+			vk_brush_vertices, vk_brush_vertex_count * sizeof(vk_world_vertices[0]));
+	}
 
 	vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
 	vkCmdBindVertexBuffers(vk_current_cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
@@ -261,6 +360,20 @@ static void VK_RecordWorldDraw(void)
 		vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
 			0, 1, &descriptorSet, 0, NULL);
 		vkCmdDraw(vk_current_cmd, vk_world_draws[i].vertex_count, 1, vk_world_draws[i].first_vertex, 0);
+	}
+
+	for (i = 0; i < vk_brush_draw_count; ++i) {
+		VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_brush_draws[i].texture);
+
+		if (!descriptorSet) {
+			continue;
+		}
+		vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+			0, sizeof(vk_brush_draws[i].mvp), vk_brush_draws[i].mvp);
+		vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+			0, 1, &descriptorSet, 0, NULL);
+		vkCmdDraw(vk_current_cmd, vk_brush_draws[i].vertex_count, 1,
+			vk_world_vertex_count + vk_brush_draws[i].first_vertex, 0);
 	}
 }
 
