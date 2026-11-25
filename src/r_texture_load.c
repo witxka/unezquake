@@ -25,6 +25,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "image.h"
 #include "crc.h"
 #include "gl_texture.h"
+#include "r_renderer.h"
 #include "r_trace.h"
 
 static void R_LoadTextureData(gltexture_t* glt, int width, int height, byte *data, int mode, int bpp);
@@ -523,7 +524,8 @@ static void R_Upload32(gltexture_t* glt, unsigned *data, int width, int height, 
 		GL_UploadTexture(glt->reference, glt->texmode, width, height, newdata);
 	}
 	else if (R_UseVulkan()) {
-		//VK_UploadTexture(glt->reference, glt->texmode, width, height, newdata);
+		renderer.TextureCreate2D(&glt->reference, width, height, glt->identifier, false);
+		renderer.TextureReplaceSubImageRGBA(glt->reference, 0, 0, width, height, newdata);
 	}
 
 	R_TextureUtil_SetFiltering(glt->reference);

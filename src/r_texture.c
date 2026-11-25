@@ -478,9 +478,8 @@ gltexture_t* R_TextureAllocateSlot(r_texture_type_id type, const char* identifie
 		glt->pathname = Q_strdup(fs_netpath);
 	}
 
-	/* WIP: texture creation for the Vulkan renderer (renderer.TextureCreate2D
-	 * is wired in VK_TextureCreate2D); pixel uploads are not implemented
-	 * yet (VK_TextureReplaceSubImageRGBA). */
+	/* Vulkan images are created/uploaded from R_Upload32() once the pixel
+	 * data is ready (renderer.TextureCreate2D + TextureReplaceSubImageRGBA). */
 
 	// Allocate storage
 	if (!glt->storage_allocated && !glt->is_array) {

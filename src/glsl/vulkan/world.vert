@@ -1,4 +1,4 @@
-// 3D world vertex shader (WIP; compiled to SPIR-V at build time).
+// 3D world vertex shader.
 #version 450
 
 layout(location = 0) in vec3 in_position;

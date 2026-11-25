@@ -104,6 +104,8 @@ typedef struct vk_options_s {
 	/* 3D world pipeline + per-frame vertex staging buffer (WIP) */
 	VkPipeline worldPipeline;
 	VkPipelineLayout worldPipelineLayout;
+	VkDescriptorSetLayout worldTextureSetLayout;
+	VkDescriptorPool worldTextureDescriptorPool;
 	VkBuffer worldVertexBuffer;
 	VkDeviceMemory worldVertexMemory;
 	void* worldVertexMapped;
@@ -136,8 +138,8 @@ typedef struct vk_hud_draw_s {
 	uint32_t vertex_count;
 } vk_hud_draw_t;
 
-// 3D world vertex: world-space position + texture coordinates (checkerboard
-// debug shading for now; texture/lightmap sampling is not wired up yet)
+// 3D world vertex: world-space position + diffuse texture coordinates
+// (lightmap sampling is not wired up yet)
 typedef struct vk_world_vertex_s {
 	float position[3];
 	float texcoord[2];
@@ -173,6 +175,8 @@ void VK_TextureUnitMultiBind(int first_unit, int num_textures, texture_ref* text
 void VK_TextureMipmapGenerate(texture_ref texture);
 void VK_TextureWrapModeClamp(texture_ref tex);
 void VK_TextureSetFiltering(texture_ref texture, texture_minification_id minification_filter, texture_magnification_id magnification_filter);
+void VK_TextureReplaceSubImageRGBA(texture_ref ref, int offsetx, int offsety, int width, int height, byte* buffer);
+VkDescriptorSet VK_TextureDescriptorSet(texture_ref texture);
 
 // vk_buffers.c
 void VK_InitialiseBufferHandling(api_buffers_t* api);

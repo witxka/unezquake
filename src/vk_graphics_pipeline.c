@@ -318,6 +318,10 @@ qbool VK_CreateWorldPipeline(void)
 	VkPipelineColorBlendStateCreateInfo colorBlending = { 0 };
 	VkPipelineShaderStageCreateInfo shaderStages[2] = { { 0 }, { 0 } };
 	VkShaderModuleCreateInfo vertModuleInfo = { 0 }, fragModuleInfo = { 0 };
+	VkDescriptorSetLayoutBinding setLayoutBinding = { 0 };
+	VkDescriptorSetLayoutCreateInfo setLayoutInfo = { 0 };
+	VkDescriptorPoolSize poolSize = { 0 };
+	VkDescriptorPoolCreateInfo poolInfo = { 0 };
 	VkPipelineLayoutCreateInfo pipelineLayoutInfo = { 0 };
 	VkPushConstantRange pushConstantRange = { 0 };
 	VkGraphicsPipelineCreateInfo pipelineInfo = { 0 };
@@ -418,9 +422,42 @@ qbool VK_CreateWorldPipeline(void)
 	shaderStages[1].module = fragShaderModule;
 	shaderStages[1].pName = "main";
 
+	/* Descriptor set layout + pool for the per-surface world textures.
+	 * One descriptor set is allocated per texture on demand. */
+	if (!vk_options.worldTextureSetLayout) {
+		setLayoutBinding.binding = 0;
+		setLayoutBinding.descriptorCount = 1;
+		setLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		setLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		setLayoutInfo.bindingCount = 1;
+		setLayoutInfo.pBindings = &setLayoutBinding;
+		if (vkCreateDescriptorSetLayout(vk_options.logicalDevice, &setLayoutInfo, NULL, &vk_options.worldTextureSetLayout) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create world descriptor set layout\n");
+			vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+			vkDestroyShaderModule(vk_options.logicalDevice, fragShaderModule, NULL);
+			return false;
+		}
+	}
+	if (!vk_options.worldTextureDescriptorPool) {
+		poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		poolSize.descriptorCount = MAX_GLTEXTURES;
+		poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+		poolInfo.maxSets = MAX_GLTEXTURES;
+		poolInfo.poolSizeCount = 1;
+		poolInfo.pPoolSizes = &poolSize;
+		if (vkCreateDescriptorPool(vk_options.logicalDevice, &poolInfo, NULL, &vk_options.worldTextureDescriptorPool) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create world descriptor pool\n");
+			vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+			vkDestroyShaderModule(vk_options.logicalDevice, fragShaderModule, NULL);
+			return false;
+		}
+	}
+
 	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	pipelineLayoutInfo.setLayoutCount = 0;
-	pipelineLayoutInfo.pSetLayouts = NULL;
+	pipelineLayoutInfo.setLayoutCount = 1;
+	pipelineLayoutInfo.pSetLayouts = &vk_options.worldTextureSetLayout;
 
 	pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 	pushConstantRange.offset = 0;
