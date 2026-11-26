@@ -30,6 +30,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "vk_local.h"
 #include "r_renderer.h"
 #include "r_matrix.h"
+#include "r_aliasmodel.h"
 #include "gl_framebuffer.h"
 #include "r_texture.h"
 
@@ -117,6 +118,57 @@ static void VK_BrushAddDraw(texture_ref texture, size_t first_vertex, const floa
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
 }
 
+typedef struct vk_alias_draw_s {
+	texture_ref texture;
+	uint32_t first_vertex;
+	uint32_t vertex_count;
+	float mvp[16];
+} vk_alias_draw_t;
+
+static vk_world_vertex_t* vk_alias_vertices;
+static size_t vk_alias_vertex_count;
+static size_t vk_alias_vertex_capacity;
+static vk_alias_draw_t* vk_alias_draws;
+static size_t vk_alias_draw_count;
+static size_t vk_alias_draw_capacity;
+
+static void VK_AliasEmitVertex(const float* position, const float* texcoord)
+{
+	vk_world_vertex_t* out;
+
+	if (vk_alias_vertex_count + 1 > vk_alias_vertex_capacity) {
+		size_t new_capacity = max(vk_alias_vertex_capacity * 2, 4096);
+		vk_alias_vertices = Q_realloc(vk_alias_vertices, new_capacity * sizeof(vk_alias_vertices[0]));
+		vk_alias_vertex_capacity = new_capacity;
+	}
+
+	out = vk_alias_vertices + vk_alias_vertex_count++;
+	VectorCopy(position, out->position);
+	out->texcoord[0] = texcoord[0];
+	out->texcoord[1] = texcoord[1];
+}
+
+static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const float* mvp)
+{
+	vk_alias_draw_t* draw;
+
+	if (vk_alias_vertex_count == first_vertex) {
+		return;
+	}
+
+	if (vk_alias_draw_count + 1 > vk_alias_draw_capacity) {
+		size_t new_capacity = max(vk_alias_draw_capacity * 2, 256);
+		vk_alias_draws = Q_realloc(vk_alias_draws, new_capacity * sizeof(vk_alias_draws[0]));
+		vk_alias_draw_capacity = new_capacity;
+	}
+
+	draw = &vk_alias_draws[vk_alias_draw_count++];
+	draw->texture = texture;
+	draw->first_vertex = (uint32_t)first_vertex;
+	draw->vertex_count = (uint32_t)(vk_alias_vertex_count - first_vertex);
+	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
+}
+
 static void VK_WorldAddDraw(texture_ref texture, size_t first_vertex)
 {
 	vk_world_draw_t* draw;
@@ -178,6 +230,8 @@ void VK_DrawWorld(void)
 	vk_world_draw_count = 0;
 	vk_brush_vertex_count = 0;
 	vk_brush_draw_count = 0;
+	vk_alias_vertex_count = 0;
+	vk_alias_draw_count = 0;
 
 	if (!world || world->type != mod_brush) {
 		return;
@@ -253,6 +307,60 @@ void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
 		}
 		VK_BrushAddDraw(tex ? tex->gl_texturenum : null_texture_reference, first_vertex, mvp);
 	}
+}
+
+static void VK_PrepareAliasModel(model_t* model, aliashdr_t* hdr)
+{
+	/* The classic renderer frees the temporary CPU pose buffer once the data
+	 * has been copied into its VBO; Vulkan reads it directly every frame, so
+	 * release any previous copy when the model is reloaded. */
+	if (model->temp_vbo_buffer) {
+		Q_free(model->temp_vbo_buffer);
+		model->temp_vbo_buffer = NULL;
+	}
+	GL_PrepareAliasModel(model, hdr);
+}
+
+static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose2, texture_ref texture, texture_ref fb_texture, qbool outline, int effects, int render_effects, float lerpfrac)
+{
+	aliashdr_t* paliashdr;
+	vbo_model_vert_t* vbo;
+	float mvp[16];
+	size_t first_vertex;
+	int i;
+	int verts_per_pose;
+
+	(void)fb_texture; (void)effects; (void)render_effects;
+
+	if (!ent || !model || model->type != mod_alias || outline) {
+		return;
+	}
+
+	paliashdr = (aliashdr_t*)Mod_Extradata(model);
+	vbo = (vbo_model_vert_t*)model->temp_vbo_buffer;
+	if (!paliashdr || !vbo || paliashdr->vertsPerPose <= 0) {
+		return;
+	}
+
+	pose1 = bound(0, pose1, paliashdr->numposes - 1);
+	pose2 = bound(0, pose2, paliashdr->numposes - 1);
+	lerpfrac = bound(0, lerpfrac, 1);
+
+	verts_per_pose = paliashdr->vertsPerPose;
+	first_vertex = vk_alias_vertex_count;
+
+	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), mvp);
+
+	for (i = 0; i < verts_per_pose; ++i) {
+		vbo_model_vert_t* v1 = &vbo[pose1 * verts_per_pose + i];
+		vbo_model_vert_t* v2 = &vbo[pose2 * verts_per_pose + i];
+		vec3_t position;
+
+		VectorInterpolate(v1->position, lerpfrac, v2->position, position);
+		VK_AliasEmitVertex(position, v1->texture_coords);
+	}
+
+	VK_AliasAddDraw(texture, first_vertex, mvp);
 }
 
 static qbool VK_WorldVertexBufferCreate(VkDeviceSize size)
@@ -334,7 +442,7 @@ static void VK_RecordWorldDraw(void)
 		return;
 	}
 
-	size = (vk_world_vertex_count + vk_brush_vertex_count) * sizeof(vk_world_vertices[0]);
+	size = (vk_world_vertex_count + vk_brush_vertex_count + vk_alias_vertex_count) * sizeof(vk_world_vertices[0]);
 	if (!VK_WorldVertexBufferEnsure(size)) {
 		return;
 	}
@@ -344,6 +452,10 @@ static void VK_RecordWorldDraw(void)
 	if (vk_brush_vertex_count) {
 		memcpy((byte*)vk_options.worldVertexMapped + vk_world_vertex_count * sizeof(vk_world_vertices[0]),
 			vk_brush_vertices, vk_brush_vertex_count * sizeof(vk_world_vertices[0]));
+	}
+	if (vk_alias_vertex_count) {
+		memcpy((byte*)vk_options.worldVertexMapped + (vk_world_vertex_count + vk_brush_vertex_count) * sizeof(vk_world_vertices[0]),
+			vk_alias_vertices, vk_alias_vertex_count * sizeof(vk_world_vertices[0]));
 	}
 
 	vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
@@ -374,6 +486,20 @@ static void VK_RecordWorldDraw(void)
 			0, 1, &descriptorSet, 0, NULL);
 		vkCmdDraw(vk_current_cmd, vk_brush_draws[i].vertex_count, 1,
 			vk_world_vertex_count + vk_brush_draws[i].first_vertex, 0);
+	}
+
+	for (i = 0; i < vk_alias_draw_count; ++i) {
+		VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_alias_draws[i].texture);
+
+		if (!descriptorSet) {
+			continue;
+		}
+		vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+			0, sizeof(vk_alias_draws[i].mvp), vk_alias_draws[i].mvp);
+		vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+			0, 1, &descriptorSet, 0, NULL);
+		vkCmdDraw(vk_current_cmd, vk_alias_draws[i].vertex_count, 1,
+			vk_world_vertex_count + vk_brush_vertex_count + vk_alias_draws[i].first_vertex, 0);
 	}
 }
 
@@ -887,6 +1013,24 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		vk_world_draw_capacity = 0;
 		vk_world_draw_count = 0;
 
+		Q_free(vk_brush_vertices);
+		vk_brush_vertices = NULL;
+		vk_brush_vertex_capacity = 0;
+		vk_brush_vertex_count = 0;
+		Q_free(vk_brush_draws);
+		vk_brush_draws = NULL;
+		vk_brush_draw_capacity = 0;
+		vk_brush_draw_count = 0;
+
+		Q_free(vk_alias_vertices);
+		vk_alias_vertices = NULL;
+		vk_alias_vertex_capacity = 0;
+		vk_alias_vertex_count = 0;
+		Q_free(vk_alias_draws);
+		vk_alias_draws = NULL;
+		vk_alias_draw_capacity = 0;
+		vk_alias_draw_count = 0;
+
 		if (vk_options.commandPool) {
 			vkDestroyCommandPool(vk_options.logicalDevice, vk_options.commandPool, NULL);
 			vk_options.commandPool = VK_NULL_HANDLE;
@@ -925,16 +1069,47 @@ static void VK_Stub_Viewport(int x, int y, int width, int height) { (void)x; (vo
 static void VK_Stub_InvalidateViewport(void) {}
 static void VK_Stub_ApplyRenderingState(r_state_id state) { (void)state; }
 static void VK_Stub_PrepareModelRendering(qbool vid_restart) { (void)vid_restart; }
-static void VK_Stub_PrepareAliasModel(model_t* model, aliashdr_t* hdr) { (void)model; (void)hdr; }
 static void VK_Stub_DrawSky(void) {}
-static void VK_Stub_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose2, texture_ref texture, texture_ref fb_texture, qbool outline, int effects, int render_effects, float lerpfrac)
-{ (void)ent; (void)model; (void)pose1; (void)pose2; (void)texture; (void)fb_texture; (void)outline; (void)effects; (void)render_effects; (void)lerpfrac; }
 static void VK_Stub_DrawAliasModelShadow(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawAliasModelPowerupShell(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawAlias3ModelPowerupShell(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawSpriteModel(entity_t* ent) { (void)ent; }
-static void VK_Stub_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec3_t up, vec3_t right)
-{ (void)model; (void)skin; (void)origin; (void)scale; (void)up; (void)right; }
+static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec3_t up, vec3_t right)
+{
+	static const float texcoords[4][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 } };
+	static const int indices[6] = { 0, 1, 2, 2, 1, 3 };
+	texture_ref texture;
+	vec3_t points[4];
+	float mvp[16];
+	size_t first_vertex;
+	int i;
+
+	if (!model || skin < 0 || skin >= MAX_SIMPLE_TEXTURES) {
+		return;
+	}
+	texture = model->simpletexture[skin];
+	if (!R_TextureReferenceIsValid(texture)) {
+		return;
+	}
+
+	VectorMA(origin, scale, up, points[0]);
+	VectorMA(points[0], -scale, right, points[0]);
+	VectorMA(origin, -scale, up, points[1]);
+	VectorMA(points[1], -scale, right, points[1]);
+	VectorMA(origin, scale, up, points[2]);
+	VectorMA(points[2], scale, right, points[2]);
+	VectorMA(origin, -scale, up, points[3]);
+	VectorMA(points[3], scale, right, points[3]);
+
+	first_vertex = vk_alias_vertex_count;
+	for (i = 0; i < 6; ++i) {
+		VK_AliasEmitVertex(points[indices[i]], texcoords[indices[i]]);
+	}
+
+	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), mvp);
+	VK_AliasAddDraw(texture, first_vertex, mvp);
+}
+
 static void VK_Stub_DrawClassicParticles(int cluster) { (void)cluster; }
 static void VK_Stub_DrawDisc(void) {}
 static void VK_Stub_SetupGL(void) {}
@@ -1003,7 +1178,7 @@ void VK_FillRendererAPI(void)
 	renderer.InvalidateViewport = VK_Stub_InvalidateViewport;
 	renderer.ApplyRenderingState = VK_Stub_ApplyRenderingState;
 	renderer.PrepareModelRendering = VK_Stub_PrepareModelRendering;
-	renderer.PrepareAliasModel = VK_Stub_PrepareAliasModel;
+	renderer.PrepareAliasModel = VK_PrepareAliasModel;
 	renderer.CvarForceRecompile = VK_Stub_CvarForceRecompile;
 
 	// Sky surfaces
@@ -1011,13 +1186,13 @@ void VK_FillRendererAPI(void)
 	renderer.DrawWorld = VK_DrawWorld;
 
 	// Entities
-	renderer.DrawAliasFrame = VK_Stub_DrawAliasFrame;
+	renderer.DrawAliasFrame = VK_DrawAliasFrame;
 	renderer.DrawAlias3Model = VK_DrawAlias3Model;
 	renderer.DrawAliasModelShadow = VK_Stub_DrawAliasModelShadow;
 	renderer.DrawAliasModelPowerupShell = VK_Stub_DrawAliasModelPowerupShell;
 	renderer.DrawAlias3ModelPowerupShell = VK_Stub_DrawAlias3ModelPowerupShell;
 	renderer.DrawSpriteModel = VK_Stub_DrawSpriteModel;
-	renderer.DrawSimpleItem = VK_Stub_DrawSimpleItem;
+	renderer.DrawSimpleItem = VK_DrawSimpleItem;
 	renderer.DrawBrushModel = VK_DrawBrushModel;
 	renderer.BrushModelCopyVertToBuffer = VK_BrushModelCopyVertToBuffer;
 
