@@ -10,7 +10,8 @@ layout(location = 1) out vec4 out_colour;
 
 void main()
 {
-	gl_Position = vec4(in_pos, 0.0, 1.0);
+	// GL-style projection -> Vulkan clip space: Y points down.
+	gl_Position = vec4(in_pos.x, -in_pos.y, 0.0, 1.0);
 	out_tex = in_tex;
 	out_colour = in_colour;
 }
