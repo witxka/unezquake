@@ -561,7 +561,132 @@ void VK_TextureUnitMultiBind(int first_unit, int num_textures, texture_ref* text
 
 void VK_TextureGet(texture_ref tex, int buffer_size, byte* buffer, int bpp)
 {
-	(void)tex; (void)buffer_size; (void)buffer; (void)bpp;
+	vk_texture_t* slot = VK_TextureFindSlot(tex);
+	VkBufferCreateInfo bufferInfo = { 0 };
+	VkMemoryRequirements memRequirements;
+	VkPhysicalDeviceMemoryProperties memoryProperties;
+	VkMemoryAllocateInfo memAllocInfo = { 0 };
+	VkCommandBufferAllocateInfo cmdAllocInfo = { 0 };
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkCommandBufferBeginInfo beginInfo = { 0 };
+	VkImageMemoryBarrier barrier = { 0 };
+	VkBufferImageCopy region = { 0 };
+	VkBuffer readbackBuffer = VK_NULL_HANDLE;
+	VkDeviceMemory readbackMemory = VK_NULL_HANDLE;
+	VkDeviceSize size;
+	void* mapped = NULL;
+	uint32_t i;
+	qbool ok = false;
+
+	(void)bpp;
+
+	if (!buffer || buffer_size <= 0) {
+		return;
+	}
+	if (!slot || !slot->image || vk_options.logicalDevice == VK_NULL_HANDLE ||
+		vk_options.commandPool == VK_NULL_HANDLE || slot->width <= 0 || slot->height <= 0) {
+		memset(buffer, 0, buffer_size);
+		return;
+	}
+
+	size = (VkDeviceSize)slot->width * slot->height * 4;
+	if (size > (VkDeviceSize)buffer_size) {
+		size = buffer_size;
+	}
+
+	bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bufferInfo.size = size;
+	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk_options.logicalDevice, &bufferInfo, NULL, &readbackBuffer) != VK_SUCCESS) {
+		memset(buffer, 0, buffer_size);
+		return;
+	}
+
+	vkGetBufferMemoryRequirements(vk_options.logicalDevice, readbackBuffer, &memRequirements);
+	vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
+	for (i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+		if ((memRequirements.memoryTypeBits & (1u << i)) &&
+			(memoryProperties.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+			(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+			break;
+		}
+	}
+	if (i == memoryProperties.memoryTypeCount) {
+		i = 0;
+	}
+
+	memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	memAllocInfo.allocationSize = memRequirements.size;
+	memAllocInfo.memoryTypeIndex = i;
+	if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &readbackMemory) != VK_SUCCESS) {
+		vkDestroyBuffer(vk_options.logicalDevice, readbackBuffer, NULL);
+		memset(buffer, 0, buffer_size);
+		return;
+	}
+	vkBindBufferMemory(vk_options.logicalDevice, readbackBuffer, readbackMemory, 0);
+
+	cmdAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cmdAllocInfo.commandPool = vk_options.commandPool;
+	cmdAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cmdAllocInfo.commandBufferCount = 1;
+	if (vkAllocateCommandBuffers(vk_options.logicalDevice, &cmdAllocInfo, &cmd) != VK_SUCCESS) {
+		vkFreeMemory(vk_options.logicalDevice, readbackMemory, NULL);
+		vkDestroyBuffer(vk_options.logicalDevice, readbackBuffer, NULL);
+		memset(buffer, 0, buffer_size);
+		return;
+	}
+
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cmd, &beginInfo);
+
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.oldLayout = slot->layout;
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = slot->image;
+	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	barrier.subresourceRange.levelCount = 1;
+	barrier.subresourceRange.layerCount = 1;
+	barrier.srcAccessMask = (slot->layout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0 : VK_ACCESS_SHADER_READ_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(cmd,
+		(slot->layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = slot->width;
+	region.imageExtent.height = slot->height;
+	region.imageExtent.depth = 1;
+	vkCmdCopyImageToBuffer(cmd, slot->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuffer, 1, &region);
+
+	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+		0, NULL, 0, NULL, 1, &barrier);
+
+	vkEndCommandBuffer(cmd);
+	if (VK_SubmitImmediate(cmd)) {
+		slot->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		if (vkMapMemory(vk_options.logicalDevice, readbackMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
+			memcpy(buffer, mapped, (size_t)size);
+			vkUnmapMemory(vk_options.logicalDevice, readbackMemory);
+			ok = true;
+		}
+	}
+
+	vkFreeCommandBuffers(vk_options.logicalDevice, vk_options.commandPool, 1, &cmd);
+	vkFreeMemory(vk_options.logicalDevice, readbackMemory, NULL);
+	vkDestroyBuffer(vk_options.logicalDevice, readbackBuffer, NULL);
+
+	if (!ok) {
+		memset(buffer, 0, buffer_size);
+	}
 }
 
 void VK_TextureInitialiseState(void)

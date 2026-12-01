@@ -28,6 +28,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <SDL_vulkan.h>
 
 #include "vk_local.h"
+#include "tr_types.h"
 #include "r_renderer.h"
 #include "r_matrix.h"
 #include "r_aliasmodel.h"
@@ -822,25 +823,16 @@ void VK_Present(void)
 		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.hudVertexBuffer, &vertexOffset);
 
 		for (i = 0; i < vk_hud_draw_count; ++i) {
-			VkDescriptorImageInfo imageInfo = { 0 };
-			VkWriteDescriptorSet writeDescriptorSet = { 0 };
+			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_hud_draws[i].texture);
 
-			imageInfo.sampler = vk_options.hudSampler;
-			imageInfo.imageView = VK_TextureView(vk_hud_draws[i].texture);
-			imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			if (!imageInfo.imageView) {
-				imageInfo.imageView = VK_TextureView(null_texture_reference);
+			if (!descriptorSet) {
+				descriptorSet = VK_TextureDescriptorSet(null_texture_reference);
+			}
+			if (!descriptorSet) {
+				continue;
 			}
 
-			writeDescriptorSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-			writeDescriptorSet.dstSet = vk_options.hudDescriptorSet;
-			writeDescriptorSet.dstBinding = 0;
-			writeDescriptorSet.descriptorCount = 1;
-			writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-			writeDescriptorSet.pImageInfo = &imageInfo;
-			vkUpdateDescriptorSets(vk_options.logicalDevice, 1, &writeDescriptorSet, 0, NULL);
-
-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipelineLayout, 0, 1, &vk_options.hudDescriptorSet, 0, NULL);
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipelineLayout, 0, 1, &descriptorSet, 0, NULL);
 			vkCmdDraw(cmd, vk_hud_draws[i].vertex_count, 1, vk_hud_draws[i].base_vertex, 0);
 		}
 	}
@@ -1057,6 +1049,35 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 
 void VK_PopulateConfig(void)
 {
+	static char version_string[64];
+	const VkPhysicalDeviceProperties* properties = &vk_options.physicalDeviceProperties;
+
+	/* The shared texture code uses these values to decide how far an image
+	 * can be scaled down while it is uploaded.  They are normally filled in
+	 * by the OpenGL context creation, which does not run for Vulkan. */
+	if (vk_options.physicalDevice == VK_NULL_HANDLE) {
+		return;
+	}
+
+	glConfig.gl_max_size_default = (int)properties->limits.maxImageDimension2D;
+	glConfig.max_3d_texture_size = (int)properties->limits.maxImageDimension3D;
+	glConfig.max_texture_depth = (int)properties->limits.maxImageArrayLayers;
+	glConfig.texture_units = 16;
+	glConfig.colorBits = 32;
+	glConfig.depthBits = 24;
+	glConfig.stencilBits = 8;
+	glConfig.hardwareType = GLHW_GENERIC;
+
+	glConfig.majorVersion = (int)VK_API_VERSION_MAJOR(properties->apiVersion);
+	glConfig.minorVersion = (int)VK_API_VERSION_MINOR(properties->apiVersion);
+	snprintf(version_string, sizeof(version_string), "Vulkan %u.%u.%u",
+		VK_API_VERSION_MAJOR(properties->apiVersion),
+		VK_API_VERSION_MINOR(properties->apiVersion),
+		VK_API_VERSION_PATCH(properties->apiVersion));
+	glConfig.version_string = (const unsigned char*)version_string;
+	glConfig.renderer_string = (const unsigned char*)properties->deviceName;
+	glConfig.vendor_string = (const unsigned char*)"Vulkan";
+	glConfig.glsl_version = (const unsigned char*)"SPIR-V";
 }
 
 /* ------------------------------------------------------------------ */
@@ -1131,7 +1152,6 @@ static size_t VK_Stub_ScreenshotWidth(void) { return 0; }
 static size_t VK_Stub_ScreenshotHeight(void) { return 0; }
 static void VK_Stub_TextureInitialiseState(void) {}
 static void VK_Stub_TextureLabelSet(texture_ref texnum, const char* identifier) { (void)texnum; (void)identifier; }
-static void VK_Stub_TextureGet(texture_ref tex, int buffer_size, byte* buffer, int bpp) { (void)tex; (void)buffer_size; (void)buffer; (void)bpp; }
 static void VK_Stub_TextureCompressionSet(qbool enabled) { (void)enabled; }
 static void VK_Stub_TextureSetAnisotropy(texture_ref texture, int anisotropy) { (void)texture; (void)anisotropy; }
 static void VK_Stub_TextureLoadCubemapFace(texture_ref cubemap, r_cubemap_direction_id direction, const byte* data, int width, int height)
@@ -1250,7 +1270,7 @@ void VK_FillRendererAPI(void)
 	renderer.TextureUnitBind = VK_TextureUnitBind;
 	renderer.TextureIsUnitBound = VK_TextureIsUnitBound;
 	renderer.TextureUnitMultiBind = VK_TextureUnitMultiBind;
-	renderer.TextureGet = VK_Stub_TextureGet;
+	renderer.TextureGet = VK_TextureGet;
 	renderer.TextureCompressionSet = VK_Stub_TextureCompressionSet;
 	renderer.TextureCreate2D = VK_TextureCreate2D;
 	renderer.TexturesCreate = VK_TexturesCreate;

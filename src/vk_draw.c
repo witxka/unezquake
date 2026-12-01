@@ -39,8 +39,7 @@ extern float overall_alpha;
 #define VK_HUD_VERTICES_COUNT (sizeof(vk_hud_vertices) / sizeof(vk_hud_vertices[0]))
 
 static vk_hud_vertex_t vk_hud_vertices[MAX_MULTI_IMAGE_BATCH * 4];
-uint32_t vk_hud_vertex_count;
-static uint32_t vk_hud_drawn_vertex_count;
+static uint32_t vk_hud_vertex_count;
 vk_hud_draw_t vk_hud_draws[MAX_MULTI_IMAGE_BATCH];
 uint32_t vk_hud_draw_count;
 
@@ -124,20 +123,24 @@ static qbool VK_HudEnsureVertexBuffer(void)
 void VK_HudResetFrame(void)
 {
 	vk_hud_vertex_count = 0;
-	vk_hud_drawn_vertex_count = 0;
 	vk_hud_draw_count = 0;
 }
 
-void VK_HudPushDraw(texture_ref texture)
+void VK_HudPushDraw(texture_ref texture, uint32_t base_vertex, uint32_t vertex_count)
 {
-	if (vk_hud_draw_count >= VK_HUD_MAX_DRAWS) {
+	if (vk_hud_draw_count >= VK_HUD_MAX_DRAWS || vertex_count == 0) {
 		return;
 	}
 	vk_hud_draws[vk_hud_draw_count].texture = texture;
-	vk_hud_draws[vk_hud_draw_count].base_vertex = vk_hud_drawn_vertex_count;
-	vk_hud_draws[vk_hud_draw_count].vertex_count = vk_hud_vertex_count - vk_hud_drawn_vertex_count;
+	vk_hud_draws[vk_hud_draw_count].base_vertex = base_vertex;
+	vk_hud_draws[vk_hud_draw_count].vertex_count = vertex_count;
 	vk_hud_draw_count++;
-	vk_hud_drawn_vertex_count = vk_hud_vertex_count;
+}
+
+static qbool VK_HudImageFits(void)
+{
+	return vk_hud_vertex_count + 4 <= VK_HUD_VERTICES_COUNT &&
+		imageData.imageCount < MAX_MULTI_IMAGE_BATCH;
 }
 
 /* --------------------------------------------------------------------- */
@@ -149,7 +152,7 @@ void VK_DrawImage(float x, float y, float width, float height, float tex_s, floa
 	vk_hud_vertex_t* verts;
 	int i;
 
-	if (vk_hud_vertex_count + 4 > VK_HUD_VERTICES_COUNT || vk_hud_draw_count >= VK_HUD_MAX_DRAWS) {
+	if (!VK_HudImageFits()) {
 		Con_DPrintf("vulkan: HUD image batch full, dropping image\n");
 		return;
 	}
@@ -176,6 +179,7 @@ void VK_DrawImage(float x, float y, float width, float height, float tex_s, floa
 	}
 
 	vk_hud_vertex_count += 4;
+	++imageData.imageCount;
 }
 
 void VK_DrawRectangle(float x, float y, float width, float height, byte* color)
@@ -184,9 +188,17 @@ void VK_DrawRectangle(float x, float y, float width, float height, byte* color)
 	float s, t;
 	byte solid_color[4];
 
+	if (!VK_HudImageFits()) {
+		return;
+	}
+
 	solid_color[0] = color[0]; solid_color[1] = color[1];
 	solid_color[2] = color[2]; solid_color[3] = color[3];
 	Atlas_SolidTextureCoordinates(&solid_texture, &s, &t);
+
+	if (!R_LogCustomImageTypeWithTexture(imagetype_image, imageData.imageCount, solid_texture)) {
+		return;
+	}
 
 	VK_DrawImage(x, y, width, height, s, t, 0, 0, solid_color, 0);
 }
@@ -215,7 +227,12 @@ void VK_HudPrepareImages(void)
 
 void VK_HudDrawImages(texture_ref texture, int start, int end)
 {
-	VK_HudPushDraw(texture);
+	if (start < 0 || end < start) {
+		return;
+	}
+
+	/* start/end are image indexes, and every image contributes four vertices. */
+	VK_HudPushDraw(texture, (uint32_t)start * 4, (uint32_t)(end - start + 1) * 4);
 }
 
 void VK_HudDrawComplete(void)

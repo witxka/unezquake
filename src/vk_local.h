@@ -150,7 +150,7 @@ extern vk_hud_draw_t vk_hud_draws[MAX_MULTI_IMAGE_BATCH];
 
 // vk_draw.c
 void VK_HudResetFrame(void);
-void VK_HudPushDraw(texture_ref texture);
+void VK_HudPushDraw(texture_ref texture, uint32_t base_vertex, uint32_t vertex_count);
 
 // vk_draw.c
 void VK_DrawImage(float x, float y, float width, float height, float tex_s, float tex_t, float tex_width, float tex_height, byte* color, int flags);
@@ -168,6 +168,7 @@ void VK_BuildLightmap(int lightmapnum);
 // vk_texture.c
 void VK_TextureCreate2D(texture_ref* texture, int width, int height, const char* name, qbool is_lightmap);
 void VK_TexturesCreate(r_texture_type_id type, int count, texture_ref* texture);
+void VK_TextureGet(texture_ref tex, int buffer_size, byte* buffer, int bpp);
 void VK_TextureDelete(texture_ref texture);
 qbool VK_TextureUnitBind(int unit, texture_ref texture);
 qbool VK_TextureIsUnitBound(int unit, texture_ref texture);
