@@ -925,6 +925,8 @@ qbool VK_Initialise(SDL_Window* window)
 
 	VK_FillRendererAPI();
 
+	VK_PopulateConfig();
+
 	Con_Printf("Vulkan initialised successfully\n");
 	return true;
 }
@@ -1043,8 +1045,6 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 
 		memset(&vk_options, 0, sizeof(vk_options));
 	}
-
-	VK_PopulateConfig();
 }
 
 void VK_PopulateConfig(void)
