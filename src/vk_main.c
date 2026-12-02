@@ -782,7 +782,8 @@ void VK_Present(void)
 		/* WIP: swapchain recreation not implemented yet */
 		return;
 	}
-	if (result != VK_SUCCESS) {
+	/* SUBOPTIMAL means the image is still usable; keep presenting. */
+	if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
 		return;
 	}
 
