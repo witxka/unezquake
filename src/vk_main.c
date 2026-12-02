@@ -34,6 +34,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_aliasmodel.h"
 #include "gl_framebuffer.h"
 #include "r_texture.h"
+#include "r_brushmodel_sky.h"
 
 vk_options_t vk_options;
 
@@ -222,6 +223,42 @@ static void VK_WorldEmitTriangle(const float* v0, const float* v1, const float* 
 	vk_world_vertex_count += 3;
 }
 
+typedef void (*vk_triangle_emit_fn)(const float* v0, const float* v1, const float* v2);
+
+/* World polygons are stored in triangle-strip order (see
+ * R_BrushModelPolygonToTriangleStrip), so replay them as a strip rather than
+ * fanning from vertex 0.  Fanning a strip reorder leaves triangular gaps. */
+static void VK_EmitPolygonTriangles(glpoly_t* poly, vk_triangle_emit_fn emit)
+{
+	int k;
+
+	for (k = 0; k + 2 < poly->numverts; ++k) {
+		if (k & 1) {
+			emit(poly->verts[k + 1], poly->verts[k], poly->verts[k + 2]);
+		}
+		else {
+			emit(poly->verts[k], poly->verts[k + 1], poly->verts[k + 2]);
+		}
+	}
+}
+
+static texture_ref VK_SurfaceTexture(msurface_t* surf)
+{
+	texture_t* tex = surf->texinfo ? R_TextureAnimation(NULL, surf->texinfo->texture) : NULL;
+
+	if (!tex) {
+		return null_texture_reference;
+	}
+
+	/* Sky textures are not loaded into tex->gl_texturenum; the engine builds
+	 * a solid sky texture instead.  Use it so sky surfaces are not holes. */
+	if ((surf->flags & SURF_DRAWSKY) && R_TextureReferenceIsValid(solidskytexture)) {
+		return solidskytexture;
+	}
+
+	return tex->gl_texturenum;
+}
+
 void VK_DrawWorld(void)
 {
 	model_t* world = cl.worldmodel;
@@ -240,23 +277,12 @@ void VK_DrawWorld(void)
 
 	for (i = 0; i < world->nummodelsurfaces; ++i) {
 		msurface_t* surf = world->surfaces + world->firstmodelsurface + i;
-		texture_t* tex = surf->texinfo ? R_TextureAnimation(NULL, surf->texinfo->texture) : NULL;
-		texture_ref texture = tex ? tex->gl_texturenum : null_texture_reference;
+		texture_ref texture = VK_SurfaceTexture(surf);
 		size_t first_vertex = vk_world_vertex_count;
 		glpoly_t* poly;
 
-		/* Sky and turbulent (water/lava/slime) surfaces need dedicated
-		 * shaders; skip them for now. */
-		if (surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB)) {
-			continue;
-		}
-
 		for (poly = surf->polys; poly; poly = poly->next) {
-			int k;
-
-			for (k = 1; k + 1 < poly->numverts; ++k) {
-				VK_WorldEmitTriangle(poly->verts[0], poly->verts[k], poly->verts[k + 1]);
-			}
+			VK_EmitPolygonTriangles(poly, VK_WorldEmitTriangle);
 		}
 
 		VK_WorldAddDraw(texture, first_vertex);
@@ -271,7 +297,6 @@ void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
 {
 	model_t* model;
 	msurface_t* surf;
-	texture_t* tex;
 	float mvp[16];
 	int i;
 
@@ -285,28 +310,23 @@ void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
 	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), mvp);
 
 	for (i = 0; i < model->nummodelsurfaces; ++i) {
-		surf = model->surfaces + model->firstmodelsurface + i;
-		tex = surf->texinfo ? R_TextureAnimation(NULL, surf->texinfo->texture) : NULL;
-		size_t first_vertex = vk_brush_vertex_count;
+		texture_ref texture;
+		size_t first_vertex;
 		glpoly_t* poly;
 
-		if (surf->flags & (SURF_DRAWSKY | SURF_DRAWTURB)) {
-			continue;
-		}
+		surf = model->surfaces + model->firstmodelsurface + i;
+		texture = VK_SurfaceTexture(surf);
+		first_vertex = vk_brush_vertex_count;
 
 		/* Draw the model's surfaces like the world path, but per entity. */
 		for (poly = surf->polys; poly; poly = poly->next) {
-			int k;
-
-			for (k = 1; k + 1 < poly->numverts; ++k) {
-				VK_BrushEmitTriangle(poly->verts[0], poly->verts[k], poly->verts[k + 1]);
-			}
+			VK_EmitPolygonTriangles(poly, VK_BrushEmitTriangle);
 		}
 
 		if (vk_brush_vertex_count == first_vertex) {
 			continue;
 		}
-		VK_BrushAddDraw(tex ? tex->gl_texturenum : null_texture_reference, first_vertex, mvp);
+		VK_BrushAddDraw(texture, first_vertex, mvp);
 	}
 }
 
