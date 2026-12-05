@@ -1425,7 +1425,34 @@ static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float sca
 
 static void VK_Stub_DrawDisc(void) {}
 static void VK_Stub_SetupGL(void) {}
-static void VK_Stub_ChainBrushModelSurfaces(model_t* model, entity_t* ent) { (void)model; (void)ent; }
+/* The engine only calls renderer.DrawBrushModel() when the model has at
+ * least one chained texture (clmodel->last_texture_chained >= 0).  The
+ * Vulkan path draws every surface directly from its polygon list, so it
+ * does not need real texture chains, but it must still report the model as
+ * drawable or all brush entities (doors, lifts, moving platforms) vanish. */
+static void VK_ChainBrushModelSurfaces(model_t* model, entity_t* ent)
+{
+	int first = model->numtextures;
+	int last = -1;
+	int i;
+
+	(void)ent;
+
+	for (i = 0; i < model->nummodelsurfaces; ++i) {
+		msurface_t* surf = model->surfaces + model->firstmodelsurface + i;
+
+		if (!surf->polys || !surf->texinfo || surf->texinfo->miptex < 0) {
+			continue;
+		}
+		first = min(first, surf->texinfo->miptex);
+		last = max(last, surf->texinfo->miptex);
+	}
+
+	if (last >= 0) {
+		model->first_texture_chained = first;
+		model->last_texture_chained = last;
+	}
+}
 static void VK_Stub_ClearRenderingSurface(qbool clear_color) { (void)clear_color; }
 static void VK_Stub_DrawWaterSurfaces(void) {}
 static void VK_Stub_ScreenDrawStart(void) {}
@@ -1526,7 +1553,7 @@ void VK_FillRendererAPI(void)
 
 	// Rendering loop
 	renderer.SetupGL = VK_Stub_SetupGL;
-	renderer.ChainBrushModelSurfaces = VK_Stub_ChainBrushModelSurfaces;
+	renderer.ChainBrushModelSurfaces = VK_ChainBrushModelSurfaces;
 	renderer.ClearRenderingSurface = VK_Stub_ClearRenderingSurface;
 	renderer.DrawWaterSurfaces = VK_Stub_DrawWaterSurfaces;
 	renderer.ScreenDrawStart = VK_Stub_ScreenDrawStart;
