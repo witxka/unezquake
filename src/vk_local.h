@@ -111,6 +111,12 @@ typedef struct vk_options_s {
 	void* worldVertexMapped;
 	VkDeviceSize worldVertexCapacity;
 
+	/* 3D sprites/particles; share the world pipeline layout and texture set
+	 * layout, but need vertex colours and different blending/depth state. */
+	VkPipeline particlePipeline;
+	VkPipeline particleMultiplyPipeline;
+	VkPipeline particleAdditivePipeline;
+
 	/* Depth buffer (recreated with the swapchain) */
 	VkImage depthImage;
 	VkDeviceMemory depthMemory;
@@ -144,6 +150,13 @@ typedef struct vk_world_vertex_s {
 	float position[3];
 	float texcoord[2];
 } vk_world_vertex_t;
+
+// 3D sprite/particle vertex: position + texture coords + per-vertex colour
+typedef struct vk_particle_vertex_s {
+	float position[3];
+	float texcoord[2];
+	uint8_t colour[4];
+} vk_particle_vertex_t;
 
 extern uint32_t vk_hud_draw_count;
 extern vk_hud_draw_t vk_hud_draws[MAX_MULTI_IMAGE_BATCH];
@@ -186,6 +199,7 @@ VkBuffer VK_BufferHandle(r_buffer_id id);
 // vk_graphics_pipeline.c
 qbool VK_CreateGraphicsPipelines(void);
 qbool VK_CreateWorldPipeline(void);
+qbool VK_CreateParticlePipelines(void);
 
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);

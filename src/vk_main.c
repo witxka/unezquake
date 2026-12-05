@@ -35,6 +35,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "gl_framebuffer.h"
 #include "r_texture.h"
 #include "r_brushmodel_sky.h"
+#include "r_sprite3d.h"
+#include "r_sprite3d_internal.h"
 
 vk_options_t vk_options;
 
@@ -171,6 +173,195 @@ static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const floa
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
 }
 
+/* ------------------------------------------------------------------ */
+/* 3D sprites / particles                                              */
+/*                                                                     */
+/* The engine collects billboards (QMB particles, classic particles,   */
+/* chat icons, coronas) into R_Sprite3D batches while rendering the    */
+/* 3D scene.  Convert them to triangles here and replay them after the */
+/* world/brush/alias draws in VK_Present().                            */
+
+typedef enum {
+	vk_particle_blend_alpha,
+	vk_particle_blend_multiply,
+	vk_particle_blend_additive
+} vk_particle_blend_t;
+
+typedef struct vk_particle_draw_s {
+	texture_ref texture;
+	uint32_t first_vertex;
+	uint32_t vertex_count;
+	int blend;
+} vk_particle_draw_t;
+
+static vk_particle_vertex_t* vk_particle_vertices;
+static size_t vk_particle_vertex_count;
+static size_t vk_particle_vertex_capacity;
+static vk_particle_draw_t* vk_particle_draws;
+static size_t vk_particle_draw_count;
+static size_t vk_particle_draw_capacity;
+static float vk_particle_mvp[16];
+
+static void VK_ParticleEmitVertex(const r_sprite3d_vert_t* v)
+{
+	vk_particle_vertex_t* out;
+
+	if (vk_particle_vertex_count + 1 > vk_particle_vertex_capacity) {
+		size_t new_capacity = max(vk_particle_vertex_capacity * 2, 4096);
+		vk_particle_vertices = Q_realloc(vk_particle_vertices, new_capacity * sizeof(vk_particle_vertices[0]));
+		vk_particle_vertex_capacity = new_capacity;
+	}
+
+	out = vk_particle_vertices + vk_particle_vertex_count++;
+	VectorCopy(v->position, out->position);
+	out->texcoord[0] = v->tex[0];
+	out->texcoord[1] = v->tex[1];
+	out->colour[0] = v->color[0];
+	out->colour[1] = v->color[1];
+	out->colour[2] = v->color[2];
+	out->colour[3] = v->color[3];
+}
+
+static void VK_ParticleAddDraw(texture_ref texture, int blend, size_t first_vertex)
+{
+	vk_particle_draw_t* draw;
+
+	if (vk_particle_vertex_count == first_vertex) {
+		return;
+	}
+
+	if (vk_particle_draw_count > 0) {
+		draw = &vk_particle_draws[vk_particle_draw_count - 1];
+		if (draw->texture.index == texture.index && draw->blend == blend &&
+			draw->first_vertex + draw->vertex_count == first_vertex) {
+			draw->vertex_count += (uint32_t)(vk_particle_vertex_count - first_vertex);
+			return;
+		}
+	}
+
+	if (vk_particle_draw_count + 1 > vk_particle_draw_capacity) {
+		size_t new_capacity = max(vk_particle_draw_capacity * 2, 256);
+		vk_particle_draws = Q_realloc(vk_particle_draws, new_capacity * sizeof(vk_particle_draws[0]));
+		vk_particle_draw_capacity = new_capacity;
+	}
+
+	draw = &vk_particle_draws[vk_particle_draw_count++];
+	draw->texture = texture;
+	draw->first_vertex = (uint32_t)first_vertex;
+	draw->vertex_count = (uint32_t)(vk_particle_vertex_count - first_vertex);
+	draw->blend = blend;
+}
+
+static int VK_SpriteBlendMode(r_state_id state)
+{
+	if (state == r_state_particles_qmb_textured_blood) {
+		return vk_particle_blend_multiply;
+	}
+	if (state == r_state_coronas) {
+		return vk_particle_blend_additive;
+	}
+
+	return vk_particle_blend_alpha;
+}
+
+void VK_Draw3DSpritesInline(void)
+{
+	unsigned int i, j;
+	int k;
+
+	vk_particle_vertex_count = 0;
+	vk_particle_draw_count = 0;
+
+	if (!batchCount || !vertexCount) {
+		R_Sprite3DClearBatches();
+		return;
+	}
+
+	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), vk_particle_mvp);
+
+	for (i = 0; i < batchCount; ++i) {
+		gl_sprite3d_batch_t* batch = &batches[i];
+		int blend;
+
+		if (!batch->count) {
+			continue;
+		}
+		blend = VK_SpriteBlendMode(batch->rendering_state);
+
+		for (j = 0; j < batch->count; ++j) {
+			texture_ref texture = R_TextureReferenceIsValid(batch->texture) ? batch->texture : batch->textures[j];
+			const r_sprite3d_vert_t* v = &verts[batch->firstVertices[j]];
+			int num_vertices = batch->numVertices[j];
+			size_t first_vertex = vk_particle_vertex_count;
+
+			if (num_vertices < 3) {
+				continue;
+			}
+			if (!R_TextureReferenceIsValid(texture)) {
+				texture = solidwhite_texture;
+			}
+
+			switch (batch->primitive_id) {
+			case r_primitive_triangle_strip:
+				for (k = 0; k + 2 < num_vertices; ++k) {
+					if (k & 1) {
+						VK_ParticleEmitVertex(&v[k + 1]);
+						VK_ParticleEmitVertex(&v[k]);
+						VK_ParticleEmitVertex(&v[k + 2]);
+					}
+					else {
+						VK_ParticleEmitVertex(&v[k]);
+						VK_ParticleEmitVertex(&v[k + 1]);
+						VK_ParticleEmitVertex(&v[k + 2]);
+					}
+				}
+				break;
+			case r_primitive_triangle_fan:
+				for (k = 1; k + 1 < num_vertices; ++k) {
+					VK_ParticleEmitVertex(&v[0]);
+					VK_ParticleEmitVertex(&v[k]);
+					VK_ParticleEmitVertex(&v[k + 1]);
+				}
+				break;
+			case r_primitive_triangles:
+				for (k = 0; k + 2 < num_vertices; k += 3) {
+					VK_ParticleEmitVertex(&v[k]);
+					VK_ParticleEmitVertex(&v[k + 1]);
+					VK_ParticleEmitVertex(&v[k + 2]);
+				}
+				break;
+			default:
+				break;
+			}
+
+			VK_ParticleAddDraw(texture, blend, first_vertex);
+		}
+	}
+
+	/* The GL renderers clear the shared sprite batches after drawing them;
+	 * do the same so vertices do not accumulate across frames. */
+	R_Sprite3DClearBatches();
+}
+
+void VK_DrawClassicParticles(int particles_to_draw)
+{
+	extern texture_ref particletexture;
+	extern int particletexture_array_index;
+	extern r_sprite3d_vert_t glvertices[];
+	r_sprite3d_vert_t* vert;
+
+	if (particles_to_draw <= 0) {
+		return;
+	}
+
+	R_Sprite3DInitialiseBatch(SPRITE3D_PARTICLES_CLASSIC, r_state_particles_classic, particletexture,
+		particletexture_array_index, r_primitive_triangles);
+	vert = R_Sprite3DAddEntry(SPRITE3D_PARTICLES_CLASSIC, 3 * particles_to_draw);
+	if (vert) {
+		memcpy(vert, glvertices, particles_to_draw * 3 * sizeof(glvertices[0]));
+	}
+}
+
 static void VK_WorldAddDraw(texture_ref texture, size_t first_vertex)
 {
 	vk_world_draw_t* draw;
@@ -270,6 +461,8 @@ void VK_DrawWorld(void)
 	vk_brush_draw_count = 0;
 	vk_alias_vertex_count = 0;
 	vk_alias_draw_count = 0;
+	vk_particle_vertex_count = 0;
+	vk_particle_draw_count = 0;
 
 	if (!world || world->type != mod_brush) {
 		return;
@@ -456,71 +649,117 @@ static qbool VK_WorldVertexBufferEnsure(VkDeviceSize size)
 static void VK_RecordWorldDraw(void)
 {
 	VkDeviceSize offset = 0;
-	VkDeviceSize size;
+	VkDeviceSize world_bytes = vk_world_vertex_count * sizeof(vk_world_vertex_t);
+	VkDeviceSize brush_bytes = vk_brush_vertex_count * sizeof(vk_world_vertex_t);
+	VkDeviceSize alias_bytes = vk_alias_vertex_count * sizeof(vk_world_vertex_t);
+	VkDeviceSize particle_bytes = vk_particle_vertex_count * sizeof(vk_particle_vertex_t);
+	VkDeviceSize particle_offset = world_bytes + brush_bytes + alias_bytes;
+	VkDeviceSize size = particle_offset + particle_bytes;
 	size_t i;
 
-	if (vk_world_vertex_count == 0 || vk_world_draw_count == 0 || vk_options.worldPipeline == VK_NULL_HANDLE) {
+	if (size == 0) {
 		return;
 	}
-
-	size = (vk_world_vertex_count + vk_brush_vertex_count + vk_alias_vertex_count) * sizeof(vk_world_vertices[0]);
 	if (!VK_WorldVertexBufferEnsure(size)) {
 		return;
 	}
 
-	memcpy(vk_options.worldVertexMapped, vk_world_vertices,
-		vk_world_vertex_count * sizeof(vk_world_vertices[0]));
-	if (vk_brush_vertex_count) {
-		memcpy((byte*)vk_options.worldVertexMapped + vk_world_vertex_count * sizeof(vk_world_vertices[0]),
-			vk_brush_vertices, vk_brush_vertex_count * sizeof(vk_world_vertices[0]));
+	if (world_bytes) {
+		memcpy(vk_options.worldVertexMapped, vk_world_vertices, world_bytes);
 	}
-	if (vk_alias_vertex_count) {
-		memcpy((byte*)vk_options.worldVertexMapped + (vk_world_vertex_count + vk_brush_vertex_count) * sizeof(vk_world_vertices[0]),
-			vk_alias_vertices, vk_alias_vertex_count * sizeof(vk_world_vertices[0]));
+	if (brush_bytes) {
+		memcpy((byte*)vk_options.worldVertexMapped + world_bytes, vk_brush_vertices, brush_bytes);
+	}
+	if (alias_bytes) {
+		memcpy((byte*)vk_options.worldVertexMapped + world_bytes + brush_bytes, vk_alias_vertices, alias_bytes);
+	}
+	if (particle_bytes) {
+		memcpy((byte*)vk_options.worldVertexMapped + particle_offset, vk_particle_vertices, particle_bytes);
 	}
 
-	vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
-	vkCmdBindVertexBuffers(vk_current_cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
+	if (vk_options.worldPipeline != VK_NULL_HANDLE) {
+		vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
+		vkCmdBindVertexBuffers(vk_current_cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
 
-	for (i = 0; i < vk_world_draw_count; ++i) {
-		VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_world_draws[i].texture);
+		for (i = 0; i < vk_world_draw_count; ++i) {
+			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_world_draws[i].texture);
 
-		if (!descriptorSet) {
-			continue;
+			if (!descriptorSet) {
+				continue;
+			}
+			vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+				0, sizeof(vk_world_mvp), vk_world_mvp);
+			vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+				0, 1, &descriptorSet, 0, NULL);
+			vkCmdDraw(vk_current_cmd, vk_world_draws[i].vertex_count, 1, vk_world_draws[i].first_vertex, 0);
 		}
-		vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-			0, sizeof(vk_world_mvp), vk_world_mvp);
-		vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
-			0, 1, &descriptorSet, 0, NULL);
-		vkCmdDraw(vk_current_cmd, vk_world_draws[i].vertex_count, 1, vk_world_draws[i].first_vertex, 0);
+
+		for (i = 0; i < vk_brush_draw_count; ++i) {
+			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_brush_draws[i].texture);
+
+			if (!descriptorSet) {
+				continue;
+			}
+			vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+				0, sizeof(vk_brush_draws[i].mvp), vk_brush_draws[i].mvp);
+			vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+				0, 1, &descriptorSet, 0, NULL);
+			vkCmdDraw(vk_current_cmd, vk_brush_draws[i].vertex_count, 1,
+				vk_world_vertex_count + vk_brush_draws[i].first_vertex, 0);
+		}
+
+		for (i = 0; i < vk_alias_draw_count; ++i) {
+			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_alias_draws[i].texture);
+
+			if (!descriptorSet) {
+				continue;
+			}
+			vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+				0, sizeof(vk_alias_draws[i].mvp), vk_alias_draws[i].mvp);
+			vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+				0, 1, &descriptorSet, 0, NULL);
+			vkCmdDraw(vk_current_cmd, vk_alias_draws[i].vertex_count, 1,
+				vk_world_vertex_count + vk_brush_vertex_count + vk_alias_draws[i].first_vertex, 0);
+		}
 	}
 
-	for (i = 0; i < vk_brush_draw_count; ++i) {
-		VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_brush_draws[i].texture);
+	if (vk_particle_vertex_count && vk_particle_draw_count) {
+		VkPipeline boundPipeline = VK_NULL_HANDLE;
 
-		if (!descriptorSet) {
-			continue;
+		vkCmdBindVertexBuffers(vk_current_cmd, 0, 1, &vk_options.worldVertexBuffer, &particle_offset);
+
+		for (i = 0; i < vk_particle_draw_count; ++i) {
+			VkPipeline pipeline;
+			VkDescriptorSet descriptorSet;
+
+			switch (vk_particle_draws[i].blend) {
+			case vk_particle_blend_multiply:
+				pipeline = vk_options.particleMultiplyPipeline;
+				break;
+			case vk_particle_blend_additive:
+				pipeline = vk_options.particleAdditivePipeline;
+				break;
+			default:
+				pipeline = vk_options.particlePipeline;
+				break;
+			}
+
+			descriptorSet = VK_TextureDescriptorSet(vk_particle_draws[i].texture);
+			if (pipeline == VK_NULL_HANDLE || !descriptorSet) {
+				continue;
+			}
+			if (pipeline != boundPipeline) {
+				vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+				boundPipeline = pipeline;
+			}
+
+			vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+				0, sizeof(vk_particle_mvp), vk_particle_mvp);
+			vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+				0, 1, &descriptorSet, 0, NULL);
+			vkCmdDraw(vk_current_cmd, vk_particle_draws[i].vertex_count, 1,
+				vk_particle_draws[i].first_vertex, 0);
 		}
-		vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-			0, sizeof(vk_brush_draws[i].mvp), vk_brush_draws[i].mvp);
-		vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
-			0, 1, &descriptorSet, 0, NULL);
-		vkCmdDraw(vk_current_cmd, vk_brush_draws[i].vertex_count, 1,
-			vk_world_vertex_count + vk_brush_draws[i].first_vertex, 0);
-	}
-
-	for (i = 0; i < vk_alias_draw_count; ++i) {
-		VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_alias_draws[i].texture);
-
-		if (!descriptorSet) {
-			continue;
-		}
-		vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-			0, sizeof(vk_alias_draws[i].mvp), vk_alias_draws[i].mvp);
-		vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
-			0, 1, &descriptorSet, 0, NULL);
-		vkCmdDraw(vk_current_cmd, vk_alias_draws[i].vertex_count, 1,
-			vk_world_vertex_count + vk_brush_vertex_count + vk_alias_draws[i].first_vertex, 0);
 	}
 }
 
@@ -538,6 +777,8 @@ static struct {
 	VkDeviceMemory memory;
 	uint32_t width;
 	uint32_t height;
+	uint32_t delay;
+	uint32_t frame;
 } vk_capture;
 
 static void VK_CaptureRecord(VkCommandBuffer cmd, uint32_t imageIndex)
@@ -564,6 +805,11 @@ static void VK_CaptureRecord(VkCommandBuffer cmd, uint32_t imageIndex)
 		vk_capture.path = path;
 		vk_capture.width = vk_options.swapChain.imageSize.width;
 		vk_capture.height = vk_options.swapChain.imageSize.height;
+		{
+			const char* delay = getenv("EZQ_VK_CAPTURE_DELAY");
+
+			vk_capture.delay = (delay && *delay) ? (uint32_t)Q_atoi(delay) : 0;
+		}
 
 		bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 		bufferInfo.size = (VkDeviceSize)vk_capture.width * vk_capture.height * 4;
@@ -595,6 +841,9 @@ static void VK_CaptureRecord(VkCommandBuffer cmd, uint32_t imageIndex)
 		vkBindBufferMemory(vk_options.logicalDevice, vk_capture.buffer, vk_capture.memory, 0);
 	}
 	if (vk_capture.recorded) {
+		return;
+	}
+	if (vk_capture.frame++ < vk_capture.delay) {
 		return;
 	}
 
@@ -635,7 +884,6 @@ static void VK_CaptureFinish(void)
 	uint8_t* pixels;
 	FILE* file;
 	size_t count = (size_t)vk_capture.width * vk_capture.height;
-	size_t nonblack = 0;
 	size_t i;
 	qbool bgr = (format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB);
 
@@ -660,24 +908,10 @@ static void VK_CaptureFinish(void)
 			rgb[1] = p[1];
 			rgb[2] = bgr ? p[0] : p[2];
 			fwrite(rgb, 1, sizeof(rgb), file);
-			if (rgb[0] > 16 || rgb[1] > 16 || rgb[2] > 16) {
-				++nonblack;
-			}
 		}
 		fclose(file);
 	}
 	vkUnmapMemory(vk_options.logicalDevice, vk_capture.memory);
-
-	{
-		FILE* log = fopen("/tmp/opencode/vk_capture.log", "w");
-
-		if (log) {
-			fprintf(log, "captured %ux%u format=%d nonblack=%.4f hud=%u map=%s\n",
-				vk_capture.width, vk_capture.height, (int)format, (double)nonblack / (double)count, vk_hud_draw_count,
-				cl.worldmodel ? cl.worldmodel->name : "?");
-			fclose(log);
-		}
-	}
 }
 
 /* 'source' is the GLC float[VERTEXSIZE] */
@@ -936,6 +1170,11 @@ qbool VK_Initialise(SDL_Window* window)
 		return false;
 	}
 
+	if (!VK_CreateParticlePipelines()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
 	if (!VK_CreateCommandBuffers()) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
@@ -980,6 +1219,18 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		if (vk_options.worldPipeline) {
 			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
 			vk_options.worldPipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.particlePipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.particlePipeline, NULL);
+			vk_options.particlePipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.particleMultiplyPipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.particleMultiplyPipeline, NULL);
+			vk_options.particleMultiplyPipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.particleAdditivePipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.particleAdditivePipeline, NULL);
+			vk_options.particleAdditivePipeline = VK_NULL_HANDLE;
 		}
 		if (vk_options.worldPipelineLayout) {
 			vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
@@ -1045,6 +1296,26 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		vk_alias_draws = NULL;
 		vk_alias_draw_capacity = 0;
 		vk_alias_draw_count = 0;
+
+		Q_free(vk_particle_vertices);
+		vk_particle_vertices = NULL;
+		vk_particle_vertex_capacity = 0;
+		vk_particle_vertex_count = 0;
+		Q_free(vk_particle_draws);
+		vk_particle_draws = NULL;
+		vk_particle_draw_capacity = 0;
+		vk_particle_draw_count = 0;
+
+		/* The capture buffer belongs to the device being destroyed. */
+		if (vk_capture.buffer) {
+			vkDestroyBuffer(vk_options.logicalDevice, vk_capture.buffer, NULL);
+			vk_capture.buffer = VK_NULL_HANDLE;
+		}
+		if (vk_capture.memory) {
+			vkFreeMemory(vk_options.logicalDevice, vk_capture.memory, NULL);
+			vk_capture.memory = VK_NULL_HANDLE;
+		}
+		memset(&vk_capture, 0, sizeof(vk_capture));
 
 		if (vk_options.commandPool) {
 			vkDestroyCommandPool(vk_options.logicalDevice, vk_options.commandPool, NULL);
@@ -1152,7 +1423,6 @@ static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float sca
 	VK_AliasAddDraw(texture, first_vertex, mvp);
 }
 
-static void VK_Stub_DrawClassicParticles(int cluster) { (void)cluster; }
 static void VK_Stub_DrawDisc(void) {}
 static void VK_Stub_SetupGL(void) {}
 static void VK_Stub_ChainBrushModelSurfaces(model_t* model, entity_t* ent) { (void)model; (void)ent; }
@@ -1180,7 +1450,6 @@ static void VK_Stub_TextureLoadCubemapFace(texture_ref cubemap, r_cubemap_direct
 static void VK_Stub_BindVertexArrayElementBuffer(r_vao_id vao, r_buffer_id ref) { (void)vao; (void)ref; }
 static void VK_Stub_Prepare3DSprites(void) {}
 static void VK_Stub_Draw3DSprites(void) {}
-static void VK_Stub_Draw3DSpritesInline(void) {}
 static qbool VK_Stub_SceneTrisSupported(void) { return false; }
 static void VK_Stub_DrawSceneTrisInline(void) {}
 static void VK_Stub_RenderFramebuffers(void) {}
@@ -1238,7 +1507,7 @@ void VK_FillRendererAPI(void)
 	renderer.BrushModelCopyVertToBuffer = VK_BrushModelCopyVertToBuffer;
 
 	// Particles
-	renderer.DrawClassicParticles = VK_Stub_DrawClassicParticles;
+	renderer.DrawClassicParticles = VK_DrawClassicParticles;
 
 	// HUD
 	renderer.DrawImage = VK_DrawImage;
@@ -1310,7 +1579,7 @@ void VK_FillRendererAPI(void)
 	// Sprites
 	renderer.Prepare3DSprites = VK_Stub_Prepare3DSprites;
 	renderer.Draw3DSprites = VK_Stub_Draw3DSprites;
-	renderer.Draw3DSpritesInline = VK_Stub_Draw3DSpritesInline;
+	renderer.Draw3DSpritesInline = VK_Draw3DSpritesInline;
 
 	// Scene triangles
 	renderer.SceneTrisSupported = VK_Stub_SceneTrisSupported;

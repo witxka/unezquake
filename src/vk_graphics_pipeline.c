@@ -36,6 +36,10 @@ extern const unsigned char world_vert_spv[];
 extern const unsigned int world_vert_spv_len;
 extern const unsigned char world_frag_spv[];
 extern const unsigned int world_frag_spv_len;
+extern const unsigned char particle_vert_spv[];
+extern const unsigned int particle_vert_spv_len;
+extern const unsigned char particle_frag_spv[];
+extern const unsigned int particle_frag_spv_len;
 
 qbool VK_CreateSampler(void)
 {
@@ -490,6 +494,163 @@ qbool VK_CreateWorldPipeline(void)
 	if (result != VK_SUCCESS) {
 		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
 		vk_options.worldPipelineLayout = VK_NULL_HANDLE;
+		return false;
+	}
+
+	return true;
+}
+
+static qbool VK_CreateParticlePipeline(VkPipeline* pipeline, r_blendfunc_t blendfunc)
+{
+	VkVertexInputBindingDescription bindingDescription = { 0 };
+	VkVertexInputAttributeDescription attributeDescriptions[3] = { { 0 } };
+	VkPipelineVertexInputStateCreateInfo vertexInputInfo = { 0 };
+	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { 0 };
+	VkViewport viewport = { 0 };
+	VkRect2D scissor = { { 0, 0 }, { 0, 0 } };
+	VkPipelineViewportStateCreateInfo viewportState = { 0 };
+	VkPipelineRasterizationStateCreateInfo rasterizer = { 0 };
+	VkPipelineMultisampleStateCreateInfo multisampling = { 0 };
+	VkPipelineDepthStencilStateCreateInfo depthStencil = { 0 };
+	VkPipelineColorBlendAttachmentState blending = { 0 };
+	VkPipelineColorBlendStateCreateInfo colorBlending = { 0 };
+	VkPipelineShaderStageCreateInfo shaderStages[2] = { { 0 }, { 0 } };
+	VkShaderModuleCreateInfo vertModuleInfo = { 0 }, fragModuleInfo = { 0 };
+	VkGraphicsPipelineCreateInfo pipelineInfo = { 0 };
+	VkShaderModule vertShaderModule = VK_NULL_HANDLE, fragShaderModule = VK_NULL_HANDLE;
+	VkResult result;
+
+	if (!vk_options.worldPipelineLayout || !vk_options.worldTextureSetLayout) {
+		return false;
+	}
+
+	if (*pipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_options.logicalDevice, *pipeline, NULL);
+		*pipeline = VK_NULL_HANDLE;
+	}
+
+	/* Vertex input: vk_particle_vertex_t (position[3] + texcoord[2] + colour[4]) */
+	bindingDescription.binding = 0;
+	bindingDescription.stride = sizeof(vk_particle_vertex_t);
+	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+	attributeDescriptions[0].location = 0;
+	attributeDescriptions[0].binding = 0;
+	attributeDescriptions[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attributeDescriptions[0].offset = (uint32_t)offsetof(vk_particle_vertex_t, position);
+
+	attributeDescriptions[1].location = 1;
+	attributeDescriptions[1].binding = 0;
+	attributeDescriptions[1].format = VK_FORMAT_R32G32_SFLOAT;
+	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_particle_vertex_t, texcoord);
+
+	attributeDescriptions[2].location = 2;
+	attributeDescriptions[2].binding = 0;
+	attributeDescriptions[2].format = VK_FORMAT_R8G8B8A8_UNORM;
+	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_particle_vertex_t, colour);
+
+	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	vertexInputInfo.vertexBindingDescriptionCount = 1;
+	vertexInputInfo.pVertexBindingDescriptions = &bindingDescription;
+	vertexInputInfo.vertexAttributeDescriptionCount = 3;
+	vertexInputInfo.pVertexAttributeDescriptions = attributeDescriptions;
+
+	inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	inputAssembly.primitiveRestartEnable = VK_FALSE;
+
+	viewport.x = 0.0f;
+	viewport.y = 0.0f;
+	viewport.width = (float)vk_options.swapChain.imageSize.width;
+	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.minDepth = 0.0f;
+	viewport.maxDepth = 1.0f;
+	scissor.extent = vk_options.swapChain.imageSize;
+
+	viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	viewportState.viewportCount = 1;
+	viewportState.pViewports = &viewport;
+	viewportState.scissorCount = 1;
+	viewportState.pScissors = &scissor;
+
+	rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rasterizer.depthClampEnable = VK_FALSE;
+	rasterizer.rasterizerDiscardEnable = VK_FALSE;
+	rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+	rasterizer.lineWidth = 1.0f;
+	rasterizer.cullMode = VK_CULL_MODE_NONE;
+	rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+
+	multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	multisampling.sampleShadingEnable = VK_FALSE;
+	multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	/* Sprites are tested against the world but must not occlude each other. */
+	depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	depthStencil.depthTestEnable = VK_TRUE;
+	depthStencil.depthWriteEnable = VK_FALSE;
+	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	depthStencil.depthBoundsTestEnable = VK_FALSE;
+	depthStencil.stencilTestEnable = VK_FALSE;
+
+	VK_BlendingConfigure(&colorBlending, &blending, blendfunc);
+
+	vertModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	vertModuleInfo.codeSize = particle_vert_spv_len;
+	vertModuleInfo.pCode = (const uint32_t*)particle_vert_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &vertModuleInfo, NULL, &vertShaderModule) != VK_SUCCESS) {
+		return false;
+	}
+	fragModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	fragModuleInfo.codeSize = particle_frag_spv_len;
+	fragModuleInfo.pCode = (const uint32_t*)particle_frag_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &fragModuleInfo, NULL, &fragShaderModule) != VK_SUCCESS) {
+		vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+		return false;
+	}
+
+	shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderStages[0].module = vertShaderModule;
+	shaderStages[0].pName = "main";
+	shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderStages[1].module = fragShaderModule;
+	shaderStages[1].pName = "main";
+
+	pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pipelineInfo.stageCount = 2;
+	pipelineInfo.pStages = shaderStages;
+	pipelineInfo.pVertexInputState = &vertexInputInfo;
+	pipelineInfo.pInputAssemblyState = &inputAssembly;
+	pipelineInfo.pViewportState = &viewportState;
+	pipelineInfo.pRasterizationState = &rasterizer;
+	pipelineInfo.pMultisampleState = &multisampling;
+	pipelineInfo.pDepthStencilState = &depthStencil;
+	pipelineInfo.pColorBlendState = &colorBlending;
+	pipelineInfo.layout = vk_options.worldPipelineLayout;
+	pipelineInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
+	pipelineInfo.subpass = 0;
+
+	result = vkCreateGraphicsPipelines(vk_options.logicalDevice, 0, 1, &pipelineInfo, NULL, pipeline);
+	vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+	vkDestroyShaderModule(vk_options.logicalDevice, fragShaderModule, NULL);
+
+	return result == VK_SUCCESS;
+}
+
+qbool VK_CreateParticlePipelines(void)
+{
+	if (!VK_CreateParticlePipeline(&vk_options.particlePipeline, r_blendfunc_premultiplied_alpha)) {
+		Con_Printf("vulkan: failed to create sprite pipeline\n");
+		return false;
+	}
+	if (!VK_CreateParticlePipeline(&vk_options.particleMultiplyPipeline, r_blendfunc_src_zero_dest_one_minus_src_color)) {
+		Con_Printf("vulkan: failed to create multiply sprite pipeline\n");
+		return false;
+	}
+	if (!VK_CreateParticlePipeline(&vk_options.particleAdditivePipeline, r_blendfunc_additive_blending)) {
+		Con_Printf("vulkan: failed to create additive sprite pipeline\n");
 		return false;
 	}
 
