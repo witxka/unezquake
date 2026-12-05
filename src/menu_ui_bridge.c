@@ -1136,6 +1136,16 @@ void M_ImGui_Frame(void)
 	int page;
 
 	if (!M_ImGui_Enabled()) {
+		// Without the ImGui menus (for example with the Vulkan renderer) the
+		// classic menu is still open when a map is started from the command
+		// line.  Close it on the transition so the game receives input.
+		started = (cls.state >= ca_connected && last_state < ca_connected) ||
+			(cls.demoplayback && !last_demoplayback);
+		if (started && key_dest == key_menu) {
+			M_LeaveMenus();
+		}
+		last_state = cls.state;
+		last_demoplayback = cls.demoplayback;
 		return;
 	}
 

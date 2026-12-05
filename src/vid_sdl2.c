@@ -1938,8 +1938,17 @@ static void VID_SDL_Init(void)
 		R_Initialise();
 
 	if (!CL_SessionIsCoordinator() && !M_ClassicMenus()) {
-		MenuUI_VidInit(sdl_window, sdl_context, glConfig.majorVersion, CL_SessionIsWorker());
-		M_ImGui_VidReady(true);
+		if (R_UseVulkan()) {
+			/* The ImGui menu backend draws through OpenGL, which is not
+			 * available with the Vulkan renderer.  Leave it disabled so
+			 * Escape and the disconnected home screen use the classic
+			 * menu path instead of issuing GL calls with no context. */
+			M_ImGui_VidReady(false);
+		}
+		else {
+			MenuUI_VidInit(sdl_window, sdl_context, glConfig.majorVersion, CL_SessionIsWorker());
+			M_ImGui_VidReady(true);
+		}
 	}
 
 	//always get/set refresh rate
