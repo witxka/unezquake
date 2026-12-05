@@ -35,10 +35,6 @@ void VID_GfxInfo_f(void)
 
 void R_Shutdown(r_shutdown_mode_t mode)
 {
-	if (renderer.Shutdown) {
-		renderer.Shutdown(mode);
-	}
-
 	CachePics_Shutdown();
 	R_LightmapShutdown();
 
@@ -57,6 +53,12 @@ void R_Shutdown(r_shutdown_mode_t mode)
 	}
 	R_DeleteTextures();
 	R_TexturesInvalidateAllReferences();
+
+	// The renderer owns the device/context the calls above need, so it is
+	// shut down last.
+	if (renderer.Shutdown) {
+		renderer.Shutdown(mode);
+	}
 }
 
 #ifdef EZ_MULTIPLE_RENDERERS

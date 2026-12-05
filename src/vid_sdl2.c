@@ -1328,14 +1328,11 @@ void VID_Shutdown(qbool restart)
 		coordinator_cursors[i] = NULL;
 	}
 
-	/* A detached worker can quit before it receives its replacement window. */
-	if (sdl_context)
+	/* A detached worker can quit before it receives its replacement window.
+	 * Vulkan has no GL context but still needs the engine-side renderer
+	 * shutdown (textures, buffers) before VK_Shutdown destroys the device. */
+	if (sdl_context || R_UseVulkan())
 		R_Shutdown(restart ? r_shutdown_restart : r_shutdown_full);
-
-#ifdef RENDERER_OPTION_VULKAN
-	if (R_UseVulkan())
-		VK_Shutdown(restart ? r_shutdown_restart : r_shutdown_full);
-#endif
 
 	if (sdl_context) {
 		SDL_GL_DeleteContext(sdl_context);
