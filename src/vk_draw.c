@@ -38,7 +38,9 @@ extern float overall_alpha;
 #define VK_HUD_MAX_DRAWS MAX_MULTI_IMAGE_BATCH
 #define VK_HUD_VERTICES_COUNT (sizeof(vk_hud_vertices) / sizeof(vk_hud_vertices[0]))
 
-static vk_hud_vertex_t vk_hud_vertices[MAX_MULTI_IMAGE_BATCH * 4];
+/* Two triangles per image: a triangle strip would connect one image's quad
+ * to the next one, producing diagonal slivers between unrelated images. */
+static vk_hud_vertex_t vk_hud_vertices[MAX_MULTI_IMAGE_BATCH * 6];
 static uint32_t vk_hud_vertex_count;
 vk_hud_draw_t vk_hud_draws[MAX_MULTI_IMAGE_BATCH];
 uint32_t vk_hud_draw_count;
@@ -139,7 +141,7 @@ void VK_HudPushDraw(texture_ref texture, uint32_t base_vertex, uint32_t vertex_c
 
 static qbool VK_HudImageFits(void)
 {
-	return vk_hud_vertex_count + 4 <= VK_HUD_VERTICES_COUNT &&
+	return vk_hud_vertex_count + 6 <= VK_HUD_VERTICES_COUNT &&
 		imageData.imageCount < MAX_MULTI_IMAGE_BATCH;
 }
 
@@ -150,12 +152,19 @@ void VK_DrawImage(float x, float y, float width, float height, float tex_s, floa
 	float v1[4], v2[4], out1[4], out2[4];
 	float alpha;
 	vk_hud_vertex_t* verts;
+	uint32_t base_vertex;
 	int i;
 
 	if (!VK_HudImageFits()) {
 		Con_DPrintf("vulkan: HUD image batch full, dropping image\n");
 		return;
 	}
+
+	/* Keep the vertex layout in sync with imageData.imageCount.  Text code
+	 * can undo the last character (R_UndoLastCharacter) when clipping a
+	 * string; writing at imageData.imageCount means the next image reuses
+	 * that slot instead of leaving an orphaned quad behind. */
+	base_vertex = (uint32_t)imageData.imageCount * 6;
 
 	v1[0] = x; v1[1] = y; v1[2] = 0.0f; v1[3] = 1.0f;
 	v2[0] = x + width; v2[1] = y + height; v2[2] = 0.0f; v2[3] = 1.0f;
@@ -164,21 +173,25 @@ void VK_DrawImage(float x, float y, float width, float height, float tex_s, floa
 
 	alpha = (color[3] * overall_alpha / 255.0f);
 
-	verts = &vk_hud_vertices[vk_hud_vertex_count];
-	/* TL, BL, TR, BR (triangle strip) */
+	verts = &vk_hud_vertices[base_vertex];
+	/* Two triangles: TL, BL, TR and BL, BR, TR. */
 	verts[0].pos[0] = out1[0]; verts[0].pos[1] = out1[1]; verts[0].tex[0] = tex_s;               verts[0].tex[1] = tex_t;
 	verts[1].pos[0] = out1[0]; verts[1].pos[1] = out2[1]; verts[1].tex[0] = tex_s;               verts[1].tex[1] = tex_t + tex_height;
 	verts[2].pos[0] = out2[0]; verts[2].pos[1] = out1[1]; verts[2].tex[0] = tex_s + tex_width; verts[2].tex[1] = tex_t;
-	verts[3].pos[0] = out2[0]; verts[3].pos[1] = out2[1]; verts[3].tex[0] = tex_s + tex_width; verts[3].tex[1] = tex_t + tex_height;
+	verts[3].pos[0] = out1[0]; verts[3].pos[1] = out2[1]; verts[3].tex[0] = tex_s;               verts[3].tex[1] = tex_t + tex_height;
+	verts[4].pos[0] = out2[0]; verts[4].pos[1] = out2[1]; verts[4].tex[0] = tex_s + tex_width; verts[4].tex[1] = tex_t + tex_height;
+	verts[5].pos[0] = out2[0]; verts[5].pos[1] = out1[1]; verts[5].tex[0] = tex_s + tex_width; verts[5].tex[1] = tex_t;
 
-	for (i = 0; i < 4; ++i) {
+	for (i = 0; i < 6; ++i) {
 		verts[i].colour[0] = (uint8_t)(color[0] * alpha);
 		verts[i].colour[1] = (uint8_t)(color[1] * alpha);
 		verts[i].colour[2] = (uint8_t)(color[2] * alpha);
 		verts[i].colour[3] = (uint8_t)(color[3] * overall_alpha);
 	}
 
-	vk_hud_vertex_count += 4;
+	if (base_vertex + 6 > vk_hud_vertex_count) {
+		vk_hud_vertex_count = base_vertex + 6;
+	}
 	++imageData.imageCount;
 }
 
@@ -208,8 +221,8 @@ void VK_AdjustImages(int first, int last, float x_offset)
 	int i, j;
 
 	for (i = first; i < last; ++i) {
-		for (j = 0; j < 4; ++j) {
-			vk_hud_vertices[i * 4 + j].pos[0] += x_offset;
+		for (j = 0; j < 6; ++j) {
+			vk_hud_vertices[i * 6 + j].pos[0] += x_offset;
 		}
 	}
 }
@@ -231,8 +244,8 @@ void VK_HudDrawImages(texture_ref texture, int start, int end)
 		return;
 	}
 
-	/* start/end are image indexes, and every image contributes four vertices. */
-	VK_HudPushDraw(texture, (uint32_t)start * 4, (uint32_t)(end - start + 1) * 4);
+	/* start/end are image indexes, and every image contributes six vertices. */
+	VK_HudPushDraw(texture, (uint32_t)start * 6, (uint32_t)(end - start + 1) * 6);
 }
 
 void VK_HudDrawComplete(void)
