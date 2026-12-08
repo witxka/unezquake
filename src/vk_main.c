@@ -1389,13 +1389,8 @@ static void VK_Stub_DrawAlias3ModelPowerupShell(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawSpriteModel(entity_t* ent) { (void)ent; }
 static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec3_t up, vec3_t right)
 {
-	static const float texcoords[4][2] = { { 0, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 } };
-	static const int indices[6] = { 0, 1, 2, 2, 1, 3 };
 	texture_ref texture;
-	vec3_t points[4];
-	float mvp[16];
-	size_t first_vertex;
-	int i;
+	r_sprite3d_vert_t* vert;
 
 	if (!model || skin < 0 || skin >= MAX_SIMPLE_TEXTURES) {
 		return;
@@ -1405,22 +1400,13 @@ static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float sca
 		return;
 	}
 
-	VectorMA(origin, scale, up, points[0]);
-	VectorMA(points[0], -scale, right, points[0]);
-	VectorMA(origin, -scale, up, points[1]);
-	VectorMA(points[1], -scale, right, points[1]);
-	VectorMA(origin, scale, up, points[2]);
-	VectorMA(points[2], scale, right, points[2]);
-	VectorMA(origin, -scale, up, points[3]);
-	VectorMA(points[3], scale, right, points[3]);
-
-	first_vertex = vk_alias_vertex_count;
-	for (i = 0; i < 6; ++i) {
-		VK_AliasEmitVertex(points[indices[i]], texcoords[indices[i]]);
+	/* Simple items are sprites: queue them with the other 3D sprites so
+	 * they are replayed by the sprite pipeline (depth test, no depth
+	 * write) after the aliases and the viewmodel, exactly like GL. */
+	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, texture);
+	if (vert) {
+		R_Sprite3DRender(vert, origin, up, right, scale, -scale, -scale, scale, 1, 1, 0);
 	}
-
-	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), mvp);
-	VK_AliasAddDraw(texture, first_vertex, mvp);
 }
 
 static void VK_Stub_DrawDisc(void) {}
