@@ -103,6 +103,7 @@ typedef struct vk_options_s {
 
 	/* 3D world pipeline + per-frame vertex staging buffer (WIP) */
 	VkPipeline worldPipeline;
+	VkPipeline outlinePipeline;
 	VkPipelineLayout worldPipelineLayout;
 	VkDescriptorSetLayout worldTextureSetLayout;
 	VkDescriptorPool worldTextureDescriptorPool;

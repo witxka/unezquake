@@ -32,6 +32,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_renderer.h"
 #include "r_matrix.h"
 #include "r_aliasmodel.h"
+#include "rulesets.h"
 #include "gl_framebuffer.h"
 #include "r_texture.h"
 #include "r_brushmodel_sky.h"
@@ -122,11 +123,26 @@ static void VK_BrushAddDraw(texture_ref texture, size_t first_vertex, const floa
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
 }
 
+typedef struct vk_alias_outline_style_s {
+	float colour[4];       /* rgb = colour, w = use player colours */
+	float top_colour[4];   /* w = view-weapon model (always top colour) */
+	float bottom_colour[4];
+} vk_alias_outline_style_t;
+
+typedef struct vk_alias_outline_constants_s {
+	float mvp[16];
+	float colour[4];
+	float top_colour[4];
+	float bottom_colour[4];
+} vk_alias_outline_constants_t;
+
 typedef struct vk_alias_draw_s {
 	texture_ref texture;
 	uint32_t first_vertex;
 	uint32_t vertex_count;
 	float mvp[16];
+	qbool outline;
+	vk_alias_outline_style_t outline_style;
 } vk_alias_draw_t;
 
 static vk_world_vertex_t* vk_alias_vertices;
@@ -152,7 +168,7 @@ static void VK_AliasEmitVertex(const float* position, const float* texcoord)
 	out->texcoord[1] = texcoord[1];
 }
 
-static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const float* mvp)
+static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const float* mvp, const vk_alias_outline_style_t* outline)
 {
 	vk_alias_draw_t* draw;
 
@@ -171,6 +187,13 @@ static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const floa
 	draw->first_vertex = (uint32_t)first_vertex;
 	draw->vertex_count = (uint32_t)(vk_alias_vertex_count - first_vertex);
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
+	draw->outline = (outline != NULL);
+	if (outline) {
+		draw->outline_style = *outline;
+	}
+	else {
+		memset(&draw->outline_style, 0, sizeof(draw->outline_style));
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -535,6 +558,45 @@ static void VK_PrepareAliasModel(model_t* model, aliashdr_t* hdr)
 	GL_PrepareAliasModel(model, hdr);
 }
 
+static void VK_AliasOutlineStyle(entity_t* ent, int render_effects, vk_alias_outline_style_t* style)
+{
+	extern cvar_t gl_outline_use_player_color, gl_outline_color_model, gl_outline_color_team, gl_outline_color_enemy;
+	float model_colour[3];
+	float team_colour[3];
+	float enemy_colour[3];
+	int i;
+
+	for (i = 0; i < 3; ++i) {
+		model_colour[i] = (float)gl_outline_color_model.color[i] / 255.0f;
+		team_colour[i] = gl_outline_color_team.string[0] ? (float)gl_outline_color_team.color[i] / 255.0f : model_colour[i];
+		enemy_colour[i] = gl_outline_color_enemy.string[0] ? (float)gl_outline_color_enemy.color[i] / 255.0f : model_colour[i];
+	}
+
+	memset(style, 0, sizeof(*style));
+
+	if ((render_effects & RF_PLAYERMODEL) && gl_outline_use_player_color.integer) {
+		style->colour[3] = 1.0f;
+		if (ent->scoreboard) {
+			int tc = 16 * bound(0, ent->scoreboard->topcolor, 13) + 8;
+			int bc = 16 * bound(0, ent->scoreboard->bottomcolor, 13) + 8;
+
+			for (i = 0; i < 3; ++i) {
+				style->top_colour[i] = (float)host_basepal[tc * 3 + i] / 256.0f;
+				style->bottom_colour[i] = (float)host_basepal[bc * 3 + i] / 256.0f;
+			}
+		}
+		style->top_colour[3] = (render_effects & RF_VWEPMODEL) ? 1.0f : 0.0f;
+	}
+	else if (render_effects & RF_PLAYERMODEL) {
+		const float* colour = (ent->scoreboard && ent->scoreboard->teammate) ? team_colour : enemy_colour;
+
+		VectorCopy(colour, style->colour);
+	}
+	else {
+		VectorCopy(model_colour, style->colour);
+	}
+}
+
 static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose2, texture_ref texture, texture_ref fb_texture, qbool outline, int effects, int render_effects, float lerpfrac)
 {
 	aliashdr_t* paliashdr;
@@ -544,9 +606,9 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 	int i;
 	int verts_per_pose;
 
-	(void)fb_texture; (void)effects; (void)render_effects;
+	(void)fb_texture; (void)effects;
 
-	if (!ent || !model || model->type != mod_alias || outline) {
+	if (!ent || !model || model->type != mod_alias) {
 		return;
 	}
 
@@ -565,6 +627,27 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 
 	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), mvp);
 
+	if (outline) {
+		vk_alias_outline_style_t style;
+		float scale = RuleSets_ModelOutlineScale();
+		vec3_t p1, p2, position;
+
+		VK_AliasOutlineStyle(ent, render_effects, &style);
+
+		for (i = 0; i < verts_per_pose; ++i) {
+			vbo_model_vert_t* v1 = &vbo[pose1 * verts_per_pose + i];
+			vbo_model_vert_t* v2 = &vbo[pose2 * verts_per_pose + i];
+
+			VectorMA(v1->position, scale, v1->normal, p1);
+			VectorMA(v2->position, scale, v2->normal, p2);
+			VectorInterpolate(p1, lerpfrac, p2, position);
+			VK_AliasEmitVertex(position, v1->texture_coords);
+		}
+
+		VK_AliasAddDraw(texture, first_vertex, mvp, &style);
+		return;
+	}
+
 	for (i = 0; i < verts_per_pose; ++i) {
 		vbo_model_vert_t* v1 = &vbo[pose1 * verts_per_pose + i];
 		vbo_model_vert_t* v2 = &vbo[pose2 * verts_per_pose + i];
@@ -574,7 +657,7 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 		VK_AliasEmitVertex(position, v1->texture_coords);
 	}
 
-	VK_AliasAddDraw(texture, first_vertex, mvp);
+	VK_AliasAddDraw(texture, first_vertex, mvp, NULL);
 }
 
 static qbool VK_WorldVertexBufferCreate(VkDeviceSize size)
@@ -678,6 +761,8 @@ static void VK_RecordWorldDraw(void)
 	}
 
 	if (vk_options.worldPipeline != VK_NULL_HANDLE) {
+		VkPipeline boundPipeline = vk_options.worldPipeline;
+
 		vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
 		vkCmdBindVertexBuffers(vk_current_cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
 
@@ -709,17 +794,49 @@ static void VK_RecordWorldDraw(void)
 		}
 
 		for (i = 0; i < vk_alias_draw_count; ++i) {
-			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_alias_draws[i].texture);
+			vk_alias_draw_t* draw = &vk_alias_draws[i];
+			uint32_t first_vertex = (uint32_t)(vk_world_vertex_count + vk_brush_vertex_count) + draw->first_vertex;
 
-			if (!descriptorSet) {
+			if (draw->outline) {
+				vk_alias_outline_constants_t constants;
+
+				if (vk_options.outlinePipeline == VK_NULL_HANDLE) {
+					continue;
+				}
+				if (boundPipeline != vk_options.outlinePipeline) {
+					vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.outlinePipeline);
+					boundPipeline = vk_options.outlinePipeline;
+				}
+
+				memcpy(constants.mvp, draw->mvp, sizeof(constants.mvp));
+				memcpy(constants.colour, draw->outline_style.colour, sizeof(constants.colour));
+				memcpy(constants.top_colour, draw->outline_style.top_colour, sizeof(constants.top_colour));
+				memcpy(constants.bottom_colour, draw->outline_style.bottom_colour, sizeof(constants.bottom_colour));
+
+				vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout,
+					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+					0, sizeof(constants), &constants);
+				vkCmdDraw(vk_current_cmd, draw->vertex_count, 1, first_vertex, 0);
 				continue;
 			}
-			vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-				0, sizeof(vk_alias_draws[i].mvp), vk_alias_draws[i].mvp);
-			vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
-				0, 1, &descriptorSet, 0, NULL);
-			vkCmdDraw(vk_current_cmd, vk_alias_draws[i].vertex_count, 1,
-				vk_world_vertex_count + vk_brush_vertex_count + vk_alias_draws[i].first_vertex, 0);
+
+			if (boundPipeline != vk_options.worldPipeline) {
+				vkCmdBindPipeline(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
+				boundPipeline = vk_options.worldPipeline;
+			}
+
+			{
+				VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(draw->texture);
+
+				if (!descriptorSet) {
+					continue;
+				}
+				vkCmdPushConstants(vk_current_cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+					0, sizeof(draw->mvp), draw->mvp);
+				vkCmdBindDescriptorSets(vk_current_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+					0, 1, &descriptorSet, 0, NULL);
+				vkCmdDraw(vk_current_cmd, draw->vertex_count, 1, first_vertex, 0);
+			}
 		}
 	}
 
@@ -1219,6 +1336,10 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		if (vk_options.worldPipeline) {
 			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
 			vk_options.worldPipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.outlinePipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.outlinePipeline, NULL);
+			vk_options.outlinePipeline = VK_NULL_HANDLE;
 		}
 		if (vk_options.particlePipeline) {
 			vkDestroyPipeline(vk_options.logicalDevice, vk_options.particlePipeline, NULL);
