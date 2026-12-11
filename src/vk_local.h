@@ -104,6 +104,7 @@ typedef struct vk_options_s {
 	/* 3D world pipeline + per-frame vertex staging buffer (WIP) */
 	VkPipeline worldPipeline;
 	VkPipeline outlinePipeline;
+	VkPipeline worldNormalPipeline;
 	VkPipelineLayout worldPipelineLayout;
 	VkDescriptorSetLayout worldTextureSetLayout;
 	VkDescriptorPool worldTextureDescriptorPool;
@@ -111,6 +112,20 @@ typedef struct vk_options_s {
 	VkDeviceMemory worldVertexMemory;
 	void* worldVertexMapped;
 	VkDeviceSize worldVertexCapacity;
+
+	/* World normal/depth capture and screen-space edge outline
+	 * (gl_outline & 2).  The capture is an MRT attachment of the first
+	 * render pass; the outline samples it in the second pass. */
+	VkFormat worldNormalsFormat;
+	VkImage worldNormalsImage;
+	VkDeviceMemory worldNormalsMemory;
+	VkImageView worldNormalsImageView;
+	VkFramebuffer* worldFramebuffers;
+	VkPipeline worldOutlinePipeline;
+	VkPipelineLayout worldOutlinePipelineLayout;
+	VkDescriptorSetLayout worldOutlineSetLayout;
+	VkDescriptorPool worldOutlineDescriptorPool;
+	VkDescriptorSet worldOutlineDescriptorSet;
 
 	/* 3D sprites/particles; share the world pipeline layout and texture set
 	 * layout, but need vertex colours and different blending/depth state. */
@@ -145,11 +160,13 @@ typedef struct vk_hud_draw_s {
 	uint32_t vertex_count;
 } vk_hud_draw_t;
 
-// 3D world vertex: world-space position + diffuse texture coordinates
+// 3D world vertex: world-space position + diffuse texture coordinates +
+// surface normal (used by the world-outline capture pass).
 // (lightmap sampling is not wired up yet)
 typedef struct vk_world_vertex_s {
 	float position[3];
 	float texcoord[2];
+	float normal[3];
 } vk_world_vertex_t;
 
 // 3D sprite/particle vertex: position + texture coords + per-vertex colour
@@ -200,6 +217,7 @@ VkBuffer VK_BufferHandle(r_buffer_id id);
 // vk_graphics_pipeline.c
 qbool VK_CreateGraphicsPipelines(void);
 qbool VK_CreateWorldPipeline(void);
+qbool VK_CreateWorldOutlinePipeline(void);
 qbool VK_CreateParticlePipelines(void);
 
 // vk_main.c
@@ -227,6 +245,7 @@ qbool VK_CreateGraphicsPipelines(void);
 // vk_renderpass.c
 typedef enum {
 	vk_renderpass_none,
+	vk_renderpass_world_normals,
 
 	vk_renderpass_count
 } vk_renderpass_id;
@@ -235,6 +254,8 @@ VkRenderPass VK_RenderPassGet(vk_renderpass_id id);
 void VK_RenderPassDelete(void);
 qbool VK_CreateDepthResources(void);
 void VK_DestroyDepthResources(void);
+qbool VK_CreateWorldNormalsResources(void);
+void VK_DestroyWorldNormalsResources(void);
 
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);

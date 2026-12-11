@@ -38,6 +38,14 @@ extern const unsigned char world_frag_spv[];
 extern const unsigned int world_frag_spv_len;
 extern const unsigned char outline_frag_spv[];
 extern const unsigned int outline_frag_spv_len;
+extern const unsigned char world_normal_vert_spv[];
+extern const unsigned int world_normal_vert_spv_len;
+extern const unsigned char world_normal_frag_spv[];
+extern const unsigned int world_normal_frag_spv_len;
+extern const unsigned char world_outline_vert_spv[];
+extern const unsigned int world_outline_vert_spv_len;
+extern const unsigned char world_outline_frag_spv[];
+extern const unsigned int world_outline_frag_spv_len;
 extern const unsigned char particle_vert_spv[];
 extern const unsigned int particle_vert_spv_len;
 extern const unsigned char particle_frag_spv[];
@@ -444,6 +452,156 @@ static qbool VK_CreateOutlinePipeline(void)
 	return true;
 }
 
+static qbool VK_CreateWorldNormalPipeline(void)
+{
+	VkVertexInputBindingDescription bindingDescription = { 0 };
+	VkVertexInputAttributeDescription attributeDescriptions[3] = { { 0 } };
+	VkPipelineVertexInputStateCreateInfo vertexInputInfo = { 0 };
+	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { 0 };
+	VkViewport viewport = { 0 };
+	VkRect2D scissor = { { 0, 0 }, { 0, 0 } };
+	VkPipelineViewportStateCreateInfo viewportState = { 0 };
+	VkPipelineRasterizationStateCreateInfo rasterizer = { 0 };
+	VkPipelineMultisampleStateCreateInfo multisampling = { 0 };
+	VkPipelineDepthStencilStateCreateInfo depthStencil = { 0 };
+	VkPipelineColorBlendAttachmentState blending[2] = { { 0 }, { 0 } };
+	VkPipelineColorBlendStateCreateInfo colorBlending = { 0 };
+	VkPipelineShaderStageCreateInfo shaderStages[2] = { { 0 }, { 0 } };
+	VkShaderModuleCreateInfo vertModuleInfo = { 0 }, fragModuleInfo = { 0 };
+	VkGraphicsPipelineCreateInfo pipelineInfo = { 0 };
+	VkShaderModule vertShaderModule = VK_NULL_HANDLE, fragShaderModule = VK_NULL_HANDLE;
+	VkResult result;
+
+	if (!vk_options.worldPipelineLayout || !vk_options.worldTextureSetLayout) {
+		return false;
+	}
+
+	if (vk_options.worldNormalPipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldNormalPipeline, NULL);
+		vk_options.worldNormalPipeline = VK_NULL_HANDLE;
+	}
+
+	/* Vertex input: vk_world_vertex_t (position + texcoord + normal) */
+	bindingDescription.binding = 0;
+	bindingDescription.stride = sizeof(vk_world_vertex_t);
+	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+	attributeDescriptions[0].location = 0;
+	attributeDescriptions[0].binding = 0;
+	attributeDescriptions[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attributeDescriptions[0].offset = (uint32_t)offsetof(vk_world_vertex_t, position);
+
+	attributeDescriptions[1].location = 1;
+	attributeDescriptions[1].binding = 0;
+	attributeDescriptions[1].format = VK_FORMAT_R32G32_SFLOAT;
+	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_world_vertex_t, texcoord);
+
+	attributeDescriptions[2].location = 2;
+	attributeDescriptions[2].binding = 0;
+	attributeDescriptions[2].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_world_vertex_t, normal);
+
+	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	vertexInputInfo.vertexBindingDescriptionCount = 1;
+	vertexInputInfo.pVertexBindingDescriptions = &bindingDescription;
+	vertexInputInfo.vertexAttributeDescriptionCount = 3;
+	vertexInputInfo.pVertexAttributeDescriptions = attributeDescriptions;
+
+	inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	inputAssembly.primitiveRestartEnable = VK_FALSE;
+
+	viewport.x = 0.0f;
+	viewport.y = 0.0f;
+	viewport.width = (float)vk_options.swapChain.imageSize.width;
+	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.minDepth = 0.0f;
+	viewport.maxDepth = 1.0f;
+	scissor.extent = vk_options.swapChain.imageSize;
+
+	viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	viewportState.viewportCount = 1;
+	viewportState.pViewports = &viewport;
+	viewportState.scissorCount = 1;
+	viewportState.pScissors = &scissor;
+
+	rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rasterizer.depthClampEnable = VK_FALSE;
+	rasterizer.rasterizerDiscardEnable = VK_FALSE;
+	rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+	rasterizer.lineWidth = 1.0f;
+	rasterizer.cullMode = VK_CULL_MODE_NONE;
+	rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+
+	multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	multisampling.sampleShadingEnable = VK_FALSE;
+	multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	depthStencil.depthTestEnable = VK_TRUE;
+	depthStencil.depthWriteEnable = VK_TRUE;
+	depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+	depthStencil.depthBoundsTestEnable = VK_FALSE;
+	depthStencil.stencilTestEnable = VK_FALSE;
+
+	/* Colour attachment 0 matches the world pipeline; attachment 1 stores
+	 * the normal/depth capture and is written without blending. */
+	VK_BlendingConfigure(&colorBlending, &blending[0], r_blendfunc_premultiplied_alpha);
+	memset(&blending[1], 0, sizeof(blending[1]));
+	blending[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+		VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	blending[1].blendEnable = VK_FALSE;
+	colorBlending.attachmentCount = 2;
+	colorBlending.pAttachments = blending;
+
+	vertModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	vertModuleInfo.codeSize = world_normal_vert_spv_len;
+	vertModuleInfo.pCode = (const uint32_t*)world_normal_vert_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &vertModuleInfo, NULL, &vertShaderModule) != VK_SUCCESS) {
+		return false;
+	}
+	fragModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	fragModuleInfo.codeSize = world_normal_frag_spv_len;
+	fragModuleInfo.pCode = (const uint32_t*)world_normal_frag_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &fragModuleInfo, NULL, &fragShaderModule) != VK_SUCCESS) {
+		vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+		return false;
+	}
+
+	shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderStages[0].module = vertShaderModule;
+	shaderStages[0].pName = "main";
+	shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderStages[1].module = fragShaderModule;
+	shaderStages[1].pName = "main";
+
+	pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pipelineInfo.stageCount = 2;
+	pipelineInfo.pStages = shaderStages;
+	pipelineInfo.pVertexInputState = &vertexInputInfo;
+	pipelineInfo.pInputAssemblyState = &inputAssembly;
+	pipelineInfo.pViewportState = &viewportState;
+	pipelineInfo.pRasterizationState = &rasterizer;
+	pipelineInfo.pMultisampleState = &multisampling;
+	pipelineInfo.pDepthStencilState = &depthStencil;
+	pipelineInfo.pColorBlendState = &colorBlending;
+	pipelineInfo.layout = vk_options.worldPipelineLayout;
+	pipelineInfo.renderPass = VK_RenderPassGet(vk_renderpass_world_normals);
+	pipelineInfo.subpass = 0;
+
+	result = vkCreateGraphicsPipelines(vk_options.logicalDevice, 0, 1, &pipelineInfo, NULL, &vk_options.worldNormalPipeline);
+	vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+	vkDestroyShaderModule(vk_options.logicalDevice, fragShaderModule, NULL);
+	if (result != VK_SUCCESS) {
+		vk_options.worldNormalPipeline = VK_NULL_HANDLE;
+		return false;
+	}
+
+	return true;
+}
+
 qbool VK_CreateWorldPipeline(void)
 {
 	VkVertexInputBindingDescription bindingDescription = { 0 };
@@ -477,6 +635,10 @@ qbool VK_CreateWorldPipeline(void)
 	if (vk_options.outlinePipeline != VK_NULL_HANDLE) {
 		vkDestroyPipeline(vk_options.logicalDevice, vk_options.outlinePipeline, NULL);
 		vk_options.outlinePipeline = VK_NULL_HANDLE;
+	}
+	if (vk_options.worldNormalPipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldNormalPipeline, NULL);
+		vk_options.worldNormalPipeline = VK_NULL_HANDLE;
 	}
 	if (vk_options.worldPipelineLayout != VK_NULL_HANDLE) {
 		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
@@ -648,6 +810,17 @@ qbool VK_CreateWorldPipeline(void)
 		return false;
 	}
 
+	if (!VK_CreateWorldNormalPipeline()) {
+		Con_Printf("vulkan: failed to create world-normal pipeline\n");
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
+		vk_options.worldPipeline = VK_NULL_HANDLE;
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.outlinePipeline, NULL);
+		vk_options.outlinePipeline = VK_NULL_HANDLE;
+		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
+		vk_options.worldPipelineLayout = VK_NULL_HANDLE;
+		return false;
+	}
+
 	return true;
 }
 
@@ -802,6 +975,201 @@ qbool VK_CreateParticlePipelines(void)
 	}
 	if (!VK_CreateParticlePipeline(&vk_options.particleAdditivePipeline, r_blendfunc_additive_blending)) {
 		Con_Printf("vulkan: failed to create additive sprite pipeline\n");
+		return false;
+	}
+
+	return true;
+}
+
+qbool VK_CreateWorldOutlinePipeline(void)
+{
+	VkDescriptorSetLayoutBinding setLayoutBinding = { 0 };
+	VkDescriptorSetLayoutCreateInfo setLayoutInfo = { 0 };
+	VkDescriptorPoolSize poolSize = { 0 };
+	VkDescriptorPoolCreateInfo poolInfo = { 0 };
+	VkDescriptorSetAllocateInfo setAllocInfo = { 0 };
+	VkDescriptorImageInfo imageInfo = { 0 };
+	VkWriteDescriptorSet writeInfo = { 0 };
+	VkPipelineLayoutCreateInfo pipelineLayoutInfo = { 0 };
+	VkPushConstantRange pushConstantRange = { 0 };
+	VkPipelineVertexInputStateCreateInfo vertexInputInfo = { 0 };
+	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { 0 };
+	VkViewport viewport = { 0 };
+	VkRect2D scissor = { { 0, 0 }, { 0, 0 } };
+	VkPipelineViewportStateCreateInfo viewportState = { 0 };
+	VkPipelineRasterizationStateCreateInfo rasterizer = { 0 };
+	VkPipelineMultisampleStateCreateInfo multisampling = { 0 };
+	VkPipelineDepthStencilStateCreateInfo depthStencil = { 0 };
+	VkPipelineColorBlendAttachmentState blending = { 0 };
+	VkPipelineColorBlendStateCreateInfo colorBlending = { 0 };
+	VkPipelineShaderStageCreateInfo shaderStages[2] = { { 0 }, { 0 } };
+	VkShaderModuleCreateInfo vertModuleInfo = { 0 }, fragModuleInfo = { 0 };
+	VkGraphicsPipelineCreateInfo pipelineInfo = { 0 };
+	VkShaderModule vertShaderModule = VK_NULL_HANDLE, fragShaderModule = VK_NULL_HANDLE;
+	VkResult result;
+
+	if (vk_options.worldNormalsImageView == VK_NULL_HANDLE || vk_options.hudSampler == VK_NULL_HANDLE) {
+		return false;
+	}
+
+	if (vk_options.worldOutlinePipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldOutlinePipeline, NULL);
+		vk_options.worldOutlinePipeline = VK_NULL_HANDLE;
+	}
+	if (vk_options.worldOutlinePipelineLayout != VK_NULL_HANDLE) {
+		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldOutlinePipelineLayout, NULL);
+		vk_options.worldOutlinePipelineLayout = VK_NULL_HANDLE;
+	}
+	if (vk_options.worldOutlineSetLayout != VK_NULL_HANDLE) {
+		vkDestroyDescriptorSetLayout(vk_options.logicalDevice, vk_options.worldOutlineSetLayout, NULL);
+		vk_options.worldOutlineSetLayout = VK_NULL_HANDLE;
+	}
+	if (vk_options.worldOutlineDescriptorPool != VK_NULL_HANDLE) {
+		vkDestroyDescriptorPool(vk_options.logicalDevice, vk_options.worldOutlineDescriptorPool, NULL);
+		vk_options.worldOutlineDescriptorPool = VK_NULL_HANDLE;
+	}
+	vk_options.worldOutlineDescriptorSet = VK_NULL_HANDLE;
+
+	/* Descriptor set: the captured world normals, sampled in the fragment
+	 * shader with texelFetch. */
+	setLayoutBinding.binding = 0;
+	setLayoutBinding.descriptorCount = 1;
+	setLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	setLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	setLayoutInfo.bindingCount = 1;
+	setLayoutInfo.pBindings = &setLayoutBinding;
+	if (vkCreateDescriptorSetLayout(vk_options.logicalDevice, &setLayoutInfo, NULL, &vk_options.worldOutlineSetLayout) != VK_SUCCESS) {
+		return false;
+	}
+
+	poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	poolSize.descriptorCount = 1;
+	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	poolInfo.maxSets = 1;
+	poolInfo.poolSizeCount = 1;
+	poolInfo.pPoolSizes = &poolSize;
+	if (vkCreateDescriptorPool(vk_options.logicalDevice, &poolInfo, NULL, &vk_options.worldOutlineDescriptorPool) != VK_SUCCESS) {
+		return false;
+	}
+
+	setAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	setAllocInfo.descriptorPool = vk_options.worldOutlineDescriptorPool;
+	setAllocInfo.descriptorSetCount = 1;
+	setAllocInfo.pSetLayouts = &vk_options.worldOutlineSetLayout;
+	if (vkAllocateDescriptorSets(vk_options.logicalDevice, &setAllocInfo, &vk_options.worldOutlineDescriptorSet) != VK_SUCCESS) {
+		return false;
+	}
+
+	imageInfo.sampler = vk_options.hudSampler;
+	imageInfo.imageView = vk_options.worldNormalsImageView;
+	imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	writeInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writeInfo.dstSet = vk_options.worldOutlineDescriptorSet;
+	writeInfo.dstBinding = 0;
+	writeInfo.descriptorCount = 1;
+	writeInfo.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writeInfo.pImageInfo = &imageInfo;
+	vkUpdateDescriptorSets(vk_options.logicalDevice, 1, &writeInfo, 0, NULL);
+
+	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipelineLayoutInfo.setLayoutCount = 1;
+	pipelineLayoutInfo.pSetLayouts = &vk_options.worldOutlineSetLayout;
+	pushConstantRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	pushConstantRange.offset = 0;
+	pushConstantRange.size = sizeof(float) * 8;
+	pipelineLayoutInfo.pushConstantRangeCount = 1;
+	pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+	if (vkCreatePipelineLayout(vk_options.logicalDevice, &pipelineLayoutInfo, NULL, &vk_options.worldOutlinePipelineLayout) != VK_SUCCESS) {
+		return false;
+	}
+
+	vertModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	vertModuleInfo.codeSize = world_outline_vert_spv_len;
+	vertModuleInfo.pCode = (const uint32_t*)world_outline_vert_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &vertModuleInfo, NULL, &vertShaderModule) != VK_SUCCESS) {
+		return false;
+	}
+	fragModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	fragModuleInfo.codeSize = world_outline_frag_spv_len;
+	fragModuleInfo.pCode = (const uint32_t*)world_outline_frag_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &fragModuleInfo, NULL, &fragShaderModule) != VK_SUCCESS) {
+		vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+		return false;
+	}
+
+	shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderStages[0].module = vertShaderModule;
+	shaderStages[0].pName = "main";
+	shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderStages[1].module = fragShaderModule;
+	shaderStages[1].pName = "main";
+
+	/* Fullscreen triangle generated in the vertex shader. */
+	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+	inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	inputAssembly.primitiveRestartEnable = VK_FALSE;
+
+	viewport.x = 0.0f;
+	viewport.y = 0.0f;
+	viewport.width = (float)vk_options.swapChain.imageSize.width;
+	viewport.height = (float)vk_options.swapChain.imageSize.height;
+	viewport.minDepth = 0.0f;
+	viewport.maxDepth = 1.0f;
+	scissor.extent = vk_options.swapChain.imageSize;
+
+	viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	viewportState.viewportCount = 1;
+	viewportState.pViewports = &viewport;
+	viewportState.scissorCount = 1;
+	viewportState.pScissors = &scissor;
+
+	rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rasterizer.depthClampEnable = VK_FALSE;
+	rasterizer.rasterizerDiscardEnable = VK_FALSE;
+	rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+	rasterizer.lineWidth = 1.0f;
+	rasterizer.cullMode = VK_CULL_MODE_NONE;
+	rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
+
+	multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	multisampling.sampleShadingEnable = VK_FALSE;
+	multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	/* No depth test, like r_state_fx_world_geometry in GL. */
+	depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	depthStencil.depthTestEnable = VK_FALSE;
+	depthStencil.depthWriteEnable = VK_FALSE;
+	depthStencil.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+	depthStencil.depthBoundsTestEnable = VK_FALSE;
+	depthStencil.stencilTestEnable = VK_FALSE;
+
+	VK_BlendingConfigure(&colorBlending, &blending, r_blendfunc_premultiplied_alpha);
+
+	pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	pipelineInfo.stageCount = 2;
+	pipelineInfo.pStages = shaderStages;
+	pipelineInfo.pVertexInputState = &vertexInputInfo;
+	pipelineInfo.pInputAssemblyState = &inputAssembly;
+	pipelineInfo.pViewportState = &viewportState;
+	pipelineInfo.pRasterizationState = &rasterizer;
+	pipelineInfo.pMultisampleState = &multisampling;
+	pipelineInfo.pDepthStencilState = &depthStencil;
+	pipelineInfo.pColorBlendState = &colorBlending;
+	pipelineInfo.layout = vk_options.worldOutlinePipelineLayout;
+	pipelineInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
+	pipelineInfo.subpass = 0;
+
+	result = vkCreateGraphicsPipelines(vk_options.logicalDevice, 0, 1, &pipelineInfo, NULL, &vk_options.worldOutlinePipeline);
+	vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
+	vkDestroyShaderModule(vk_options.logicalDevice, fragShaderModule, NULL);
+	if (result != VK_SUCCESS) {
+		vk_options.worldOutlinePipeline = VK_NULL_HANDLE;
 		return false;
 	}
 

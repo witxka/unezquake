@@ -143,6 +143,20 @@ void VK_DestroySwapChain(void)
 		vk_options.swapChain.framebuffers = NULL;
 	}
 
+	if (vk_options.worldFramebuffers) {
+		uint32_t i;
+
+		for (i = 0; i < vk_options.swapChain.imageCount; ++i) {
+			if (vk_options.worldFramebuffers[i] != VK_NULL_HANDLE) {
+				vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.worldFramebuffers[i], NULL);
+			}
+		}
+
+		Q_free(vk_options.worldFramebuffers);
+		vk_options.worldFramebuffers = NULL;
+	}
+
+	VK_DestroyWorldNormalsResources();
 	VK_DestroyDepthResources();
 
 	if (vk_options.swapChain.imageViews) {
