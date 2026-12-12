@@ -149,6 +149,8 @@ typedef struct vk_alias_draw_s {
 	uint32_t vertex_count;
 	float mvp[16];
 	qbool outline;
+	float outline_scale;
+	entity_t* entity;      /* set on outline requests and their source draw */
 	vk_alias_outline_style_t outline_style;
 } vk_alias_draw_t;
 
@@ -159,7 +161,7 @@ static vk_alias_draw_t* vk_alias_draws;
 static size_t vk_alias_draw_count;
 static size_t vk_alias_draw_capacity;
 
-static void VK_AliasEmitVertex(const float* position, const float* texcoord)
+static void VK_AliasEmitVertex(const float* position, const float* texcoord, const float* normal)
 {
 	vk_world_vertex_t* out;
 
@@ -173,16 +175,17 @@ static void VK_AliasEmitVertex(const float* position, const float* texcoord)
 	VectorCopy(position, out->position);
 	out->texcoord[0] = texcoord[0];
 	out->texcoord[1] = texcoord[1];
-	VectorClear(out->normal);
+	if (normal) {
+		VectorCopy(normal, out->normal);
+	}
+	else {
+		VectorClear(out->normal);
+	}
 }
 
-static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const float* mvp, const vk_alias_outline_style_t* outline)
+static vk_alias_draw_t* VK_AliasAllocDraw(void)
 {
 	vk_alias_draw_t* draw;
-
-	if (vk_alias_vertex_count == first_vertex) {
-		return;
-	}
 
 	if (vk_alias_draw_count + 1 > vk_alias_draw_capacity) {
 		size_t new_capacity = max(vk_alias_draw_capacity * 2, 256);
@@ -191,16 +194,71 @@ static void VK_AliasAddDraw(texture_ref texture, size_t first_vertex, const floa
 	}
 
 	draw = &vk_alias_draws[vk_alias_draw_count++];
+	memset(draw, 0, sizeof(*draw));
+	return draw;
+}
+
+static void VK_AliasAddDraw(entity_t* ent, texture_ref texture, size_t first_vertex, const float* mvp, const vk_alias_outline_style_t* outline)
+{
+	vk_alias_draw_t* draw;
+
+	if (vk_alias_vertex_count == first_vertex) {
+		return;
+	}
+
+	draw = VK_AliasAllocDraw();
 	draw->texture = texture;
 	draw->first_vertex = (uint32_t)first_vertex;
 	draw->vertex_count = (uint32_t)(vk_alias_vertex_count - first_vertex);
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
 	draw->outline = (outline != NULL);
+	draw->entity = ent;
 	if (outline) {
 		draw->outline_style = *outline;
 	}
-	else {
-		memset(&draw->outline_style, 0, sizeof(draw->outline_style));
+}
+
+/* Outline passes are traversed before the opaque alias pass, so an outline
+ * draw is recorded as an empty request first and then attached to the vertex
+ * range of the model's regular draw.  The shell is extruded in the vertex
+ * shader, so the geometry is emitted and uploaded only once. */
+static void VK_AliasAddOutlineRequest(entity_t* ent, texture_ref texture, const float* mvp, float scale, const vk_alias_outline_style_t* style)
+{
+	vk_alias_draw_t* draw = VK_AliasAllocDraw();
+
+	draw->texture = texture;
+	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
+	draw->outline = true;
+	draw->outline_scale = scale;
+	draw->entity = ent;
+	draw->outline_style = *style;
+}
+
+static qbool VK_AliasHasOutlineRequest(const entity_t* ent)
+{
+	size_t i;
+
+	for (i = 0; i < vk_alias_draw_count; ++i) {
+		if (vk_alias_draws[i].outline && vk_alias_draws[i].entity == ent) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void VK_AliasAttachOutline(const entity_t* ent, size_t first_vertex, size_t vertex_count)
+{
+	size_t i;
+
+	for (i = 0; i < vk_alias_draw_count; ++i) {
+		vk_alias_draw_t* draw = &vk_alias_draws[i];
+
+		if (draw->outline && draw->entity == ent && draw->vertex_count == 0) {
+			draw->first_vertex = (uint32_t)first_vertex;
+			draw->vertex_count = (uint32_t)vertex_count;
+			return;
+		}
 	}
 }
 
@@ -658,34 +716,33 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 	if (outline) {
 		vk_alias_outline_style_t style;
 		float scale = RuleSets_ModelOutlineScale();
-		vec3_t p1, p2, position;
 
 		VK_AliasOutlineStyle(ent, render_effects, &style);
+		VK_AliasAddOutlineRequest(ent, texture, mvp, scale, &style);
+		return;
+	}
+
+	{
+		qbool needs_normals = VK_AliasHasOutlineRequest(ent);
 
 		for (i = 0; i < verts_per_pose; ++i) {
 			vbo_model_vert_t* v1 = &vbo[pose1 * verts_per_pose + i];
 			vbo_model_vert_t* v2 = &vbo[pose2 * verts_per_pose + i];
+			vec3_t position, normal;
 
-			VectorMA(v1->position, scale, v1->normal, p1);
-			VectorMA(v2->position, scale, v2->normal, p2);
-			VectorInterpolate(p1, lerpfrac, p2, position);
-			VK_AliasEmitVertex(position, v1->texture_coords);
+			VectorInterpolate(v1->position, lerpfrac, v2->position, position);
+			if (needs_normals) {
+				VectorInterpolate(v1->normal, lerpfrac, v2->normal, normal);
+				VK_AliasEmitVertex(position, v1->texture_coords, normal);
+			}
+			else {
+				VK_AliasEmitVertex(position, v1->texture_coords, NULL);
+			}
 		}
-
-		VK_AliasAddDraw(texture, first_vertex, mvp, &style);
-		return;
 	}
 
-	for (i = 0; i < verts_per_pose; ++i) {
-		vbo_model_vert_t* v1 = &vbo[pose1 * verts_per_pose + i];
-		vbo_model_vert_t* v2 = &vbo[pose2 * verts_per_pose + i];
-		vec3_t position;
-
-		VectorInterpolate(v1->position, lerpfrac, v2->position, position);
-		VK_AliasEmitVertex(position, v1->texture_coords);
-	}
-
-	VK_AliasAddDraw(texture, first_vertex, mvp, NULL);
+	VK_AliasAddDraw(ent, texture, first_vertex, mvp, NULL);
+	VK_AliasAttachOutline(ent, first_vertex, vk_alias_vertex_count - first_vertex);
 }
 
 static qbool VK_WorldVertexBufferCreate(VkDeviceSize size)
@@ -868,6 +925,66 @@ static void VK_RecordWorldOutline(VkCommandBuffer cmd)
 	vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 
+/* Draw the alias list in two groups: opaque models first, outline shells
+ * last.  The shell is pushed out along the vertex normals and sits behind
+ * the model surface, so drawing it after the model lets early-Z reject the
+ * shell interior and only shade the rim, the way the GL renderer does. */
+static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline* boundPipeline)
+{
+	size_t i;
+
+	for (i = 0; i < vk_alias_draw_count; ++i) {
+		vk_alias_draw_t* draw = &vk_alias_draws[i];
+		uint32_t first_vertex = (uint32_t)(vk_world_vertex_count + vk_brush_vertex_count) + draw->first_vertex;
+
+		if (draw->outline != outlines) {
+			continue;
+		}
+		if (outlines && draw->vertex_count == 0) {
+			continue;
+		}
+
+		if (outlines) {
+			vk_alias_outline_constants_t constants;
+
+			if (vk_options.outlinePipeline == VK_NULL_HANDLE) {
+				continue;
+			}
+			if (*boundPipeline != vk_options.outlinePipeline) {
+				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.outlinePipeline);
+				*boundPipeline = vk_options.outlinePipeline;
+			}
+
+			memcpy(constants.mvp, draw->mvp, sizeof(constants.mvp));
+			memcpy(constants.colour, draw->outline_style.colour, sizeof(constants.colour));
+			memcpy(constants.top_colour, draw->outline_style.top_colour, sizeof(constants.top_colour));
+			memcpy(constants.bottom_colour, draw->outline_style.bottom_colour, sizeof(constants.bottom_colour));
+			constants.bottom_colour[3] = draw->outline_scale;
+
+			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout,
+				VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof(constants), &constants);
+			vkCmdDraw(cmd, draw->vertex_count, 1, first_vertex, 0);
+		}
+		else {
+			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(draw->texture);
+
+			if (!descriptorSet) {
+				continue;
+			}
+			if (*boundPipeline != vk_options.worldPipeline) {
+				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
+				*boundPipeline = vk_options.worldPipeline;
+			}
+			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+				0, sizeof(draw->mvp), draw->mvp);
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+				0, 1, &descriptorSet, 0, NULL);
+			vkCmdDraw(cmd, draw->vertex_count, 1, first_vertex, 0);
+		}
+	}
+}
+
 /* Brush models, alias models and particles; runs after the world outline so
  * entities cover the map edges, matching the GL pass order. */
 static void VK_RecordWorldEntities(VkCommandBuffer cmd)
@@ -899,51 +1016,8 @@ static void VK_RecordWorldEntities(VkCommandBuffer cmd)
 				vk_world_vertex_count + vk_brush_draws[i].first_vertex, 0);
 		}
 
-		for (i = 0; i < vk_alias_draw_count; ++i) {
-			vk_alias_draw_t* draw = &vk_alias_draws[i];
-			uint32_t first_vertex = (uint32_t)(vk_world_vertex_count + vk_brush_vertex_count) + draw->first_vertex;
-
-			if (draw->outline) {
-				vk_alias_outline_constants_t constants;
-
-				if (vk_options.outlinePipeline == VK_NULL_HANDLE) {
-					continue;
-				}
-				if (boundPipeline != vk_options.outlinePipeline) {
-					vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.outlinePipeline);
-					boundPipeline = vk_options.outlinePipeline;
-				}
-
-				memcpy(constants.mvp, draw->mvp, sizeof(constants.mvp));
-				memcpy(constants.colour, draw->outline_style.colour, sizeof(constants.colour));
-				memcpy(constants.top_colour, draw->outline_style.top_colour, sizeof(constants.top_colour));
-				memcpy(constants.bottom_colour, draw->outline_style.bottom_colour, sizeof(constants.bottom_colour));
-
-				vkCmdPushConstants(cmd, vk_options.worldPipelineLayout,
-					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-					0, sizeof(constants), &constants);
-				vkCmdDraw(cmd, draw->vertex_count, 1, first_vertex, 0);
-				continue;
-			}
-
-			if (boundPipeline != vk_options.worldPipeline) {
-				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
-				boundPipeline = vk_options.worldPipeline;
-			}
-
-			{
-				VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(draw->texture);
-
-				if (!descriptorSet) {
-					continue;
-				}
-				vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-					0, sizeof(draw->mvp), draw->mvp);
-				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
-					0, 1, &descriptorSet, 0, NULL);
-				vkCmdDraw(cmd, draw->vertex_count, 1, first_vertex, 0);
-			}
-		}
+		VK_RecordAliasDraws(cmd, false, &boundPipeline);
+		VK_RecordAliasDraws(cmd, true, &boundPipeline);
 	}
 
 	if (vk_particle_vertex_count && vk_particle_draw_count) {
@@ -1750,7 +1824,12 @@ static void VK_ChainBrushModelSurfaces(model_t* model, entity_t* ent)
 static void VK_Stub_ClearRenderingSurface(qbool clear_color) { (void)clear_color; }
 static void VK_Stub_DrawWaterSurfaces(void) {}
 static void VK_Stub_ScreenDrawStart(void) {}
-static void VK_Stub_EnsureFinished(void) {}
+static void VK_EnsureFinished(void)
+{
+	if (vk_options.logicalDevice != VK_NULL_HANDLE) {
+		vkDeviceWaitIdle(vk_options.logicalDevice);
+	}
+}
 static void VK_Stub_Begin2DRendering(void) {}
 static qbool VK_Stub_IsFramebufferEnabled3D(void) { return false; }
 static void VK_Stub_RenderView(void) {}
@@ -1851,7 +1930,7 @@ void VK_FillRendererAPI(void)
 	renderer.ClearRenderingSurface = VK_Stub_ClearRenderingSurface;
 	renderer.DrawWaterSurfaces = VK_Stub_DrawWaterSurfaces;
 	renderer.ScreenDrawStart = VK_Stub_ScreenDrawStart;
-	renderer.EnsureFinished = VK_Stub_EnsureFinished;
+	renderer.EnsureFinished = VK_EnsureFinished;
 	renderer.Begin2DRendering = VK_Stub_Begin2DRendering;
 	renderer.IsFramebufferEnabled3D = VK_Stub_IsFramebufferEnabled3D;
 

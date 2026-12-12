@@ -38,6 +38,8 @@ extern const unsigned char world_frag_spv[];
 extern const unsigned int world_frag_spv_len;
 extern const unsigned char outline_frag_spv[];
 extern const unsigned int outline_frag_spv_len;
+extern const unsigned char outline_vert_spv[];
+extern const unsigned int outline_vert_spv_len;
 extern const unsigned char world_normal_vert_spv[];
 extern const unsigned int world_normal_vert_spv_len;
 extern const unsigned char world_normal_frag_spv[];
@@ -319,7 +321,7 @@ qbool VK_CreateGraphicsPipelines(void)
 static qbool VK_CreateOutlinePipeline(void)
 {
 	VkVertexInputBindingDescription bindingDescription = { 0 };
-	VkVertexInputAttributeDescription attributeDescriptions[2] = { { 0 } };
+	VkVertexInputAttributeDescription attributeDescriptions[3] = { { 0 } };
 	VkPipelineVertexInputStateCreateInfo vertexInputInfo = { 0 };
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly = { 0 };
 	VkViewport viewport = { 0 };
@@ -340,8 +342,8 @@ static qbool VK_CreateOutlinePipeline(void)
 		return false;
 	}
 
-	/* Same vertex layout as the world pipeline; the normal offset is applied
-	 * on the CPU before the vertices are staged. */
+	/* Alias outlines reuse the regular model vertex range; the vertex shader
+	 * extrudes it along the stored model-space normal. */
 	bindingDescription.binding = 0;
 	bindingDescription.stride = sizeof(vk_world_vertex_t);
 	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
@@ -356,10 +358,15 @@ static qbool VK_CreateOutlinePipeline(void)
 	attributeDescriptions[1].format = VK_FORMAT_R32G32_SFLOAT;
 	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_world_vertex_t, texcoord);
 
+	attributeDescriptions[2].location = 2;
+	attributeDescriptions[2].binding = 0;
+	attributeDescriptions[2].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_world_vertex_t, normal);
+
 	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	vertexInputInfo.vertexBindingDescriptionCount = 1;
 	vertexInputInfo.pVertexBindingDescriptions = &bindingDescription;
-	vertexInputInfo.vertexAttributeDescriptionCount = 2;
+	vertexInputInfo.vertexAttributeDescriptionCount = 3;
 	vertexInputInfo.pVertexAttributeDescriptions = attributeDescriptions;
 
 	inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -405,8 +412,8 @@ static qbool VK_CreateOutlinePipeline(void)
 	VK_BlendingConfigure(&colorBlending, &blending, r_blendfunc_overwrite);
 
 	vertModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	vertModuleInfo.codeSize = world_vert_spv_len;
-	vertModuleInfo.pCode = (const uint32_t*)world_vert_spv;
+	vertModuleInfo.codeSize = outline_vert_spv_len;
+	vertModuleInfo.pCode = (const uint32_t*)outline_vert_spv;
 	if (vkCreateShaderModule(vk_options.logicalDevice, &vertModuleInfo, NULL, &vertShaderModule) != VK_SUCCESS) {
 		return false;
 	}
