@@ -27,11 +27,31 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_local.h"
 #include "r_aliasmodel.h"
 #include "image.h"
+#if defined(WITH_NQPROGS) && !defined(CLIENTONLY)
+#include "server.h"
+#include "vfs.h"
+#endif
 
 static void Mod_FloodFillSkin(byte *skin, int skinwidth, int skinheight);
 
 //byte player_8bit_texels[320 * 200];
 byte player_8bit_texels[256*256]; // Workaround for new player model, isn't proper for "real" quake skins
+
+// True for a model file from the game directory of a NetQuake mod, which brings its own player model
+static qbool Mod_FromNQModGameDir(model_t* mod)
+{
+#if defined(WITH_NQPROGS) && !defined(CLIENTONLY)
+	return PR1_NQProgsIsClosest() && FS_FileInGameDir(mod->name);
+#else
+	return false;
+#endif
+}
+
+// True for a player model drawn with its own skins, decided when it was loaded
+qbool Mod_PlayerModelUsesOwnSkins(model_t* mod)
+{
+	return mod->type == mod_alias && ((aliashdr_t *)Mod_Extradata(mod))->ownplayerskins;
+}
 
 void R_CompressFullbrightTexture(byte* skin_pixels, int skin_width, int skin_height, byte* fb_pixels, int fb_width, int fb_height)
 {
@@ -43,9 +63,9 @@ void R_CompressFullbrightTexture(byte* skin_pixels, int skin_width, int skin_hei
 	R_TextureRescaleOverlay(&fb_pixels, &fb_width, &fb_height, skin_width, skin_height);
 
 	// adjust fb-texture to add alpha (this is from (TEX_FULLBRIGHT | TEX_LUMA) processing)
-	for (x = 0; x < skin_width; ++x) {
-		for (y = 0; y < skin_height; ++y) {
-			int base = (x + y * skin_width) * 4;
+	for (x = 0; x < fb_width; ++x) {
+		for (y = 0; y < fb_height; ++y) {
+			int base = (x + y * fb_width) * 4;
 			extern cvar_t gl_wicked_luma_level;
 
 			// For luma textures that don't have alpha component (or are just incorrect)
@@ -139,9 +159,9 @@ static texture_ref Mod_LoadExternalSkin(model_t* loadmodel, char *identifier, te
 	return texnum;
 }
 
-void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskintype, const byte* end)
+void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskintype, const byte** end)
 {
-	int i, j, k, s, groupskins, firstskin, texmode = 0;
+	int i, j, k, s, groupskins, firstskin, pad, texmode = 0;
 	texture_ref gl_texnum, fb_texnum;
 	char basename[64], identifier[64];
 	daliasskingroup_t *pinskingroup;
@@ -153,6 +173,10 @@ void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskin
 
 	s = pheader->skinwidth * pheader->skinheight;
 
+	// A player model keeps its own skins when a NetQuake mod brings it or its skin can't be remapped.
+	// Decided here because the file-system queries are too slow for every frame.
+	pheader->ownplayerskins = loadmodel->modhint == MOD_PLAYER && (s > sizeof(player_8bit_texels) || Mod_FromNQModGameDir(loadmodel));
+
 	COM_StripExtension(COM_SkipPath(loadmodel->name), basename, sizeof(basename));
 
 	texmode |= TEX_MIPMAP;
@@ -160,17 +184,13 @@ void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskin
 	texmode |= (!gl_scaleModelTextures.value && !loadmodel->isworldmodel) ? TEX_NOSCALE : 0;
 
 	for (i = 0; i < numskins; i++) {
-		Mod_CheckAliasData(loadmodel, pskintype, 1, sizeof(*pskintype), end);
+		Mod_CheckAliasData(loadmodel, pskintype, 1, sizeof(*pskintype), *end);
 		if (pskintype->type == ALIAS_SKIN_SINGLE) {
-			Mod_CheckAliasData(loadmodel, pskintype + 1, s, 1, end);
+			Mod_CheckAliasData(loadmodel, pskintype + 1, s, 1, *end);
 			Mod_FloodFillSkin((byte *)(pskintype + 1), pheader->skinwidth, pheader->skinheight);
 
-			// save 8 bit texels for the player model to remap
-			if (loadmodel->modhint == MOD_PLAYER) {
-				if (s > sizeof(player_8bit_texels)) {
-					Host_Error("Mod_LoadAllSkins: Player skin too large (model %s)", loadmodel->name);
-					return NULL;
-				}
+			// save 8 bit texels for the player model to remap, a larger skin is drawn untranslated
+			if (loadmodel->modhint == MOD_PLAYER && s <= sizeof(player_8bit_texels)) {
 				memcpy(player_8bit_texels, (byte *)(pskintype + 1), s);
 			}
 
@@ -192,21 +212,22 @@ void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskin
 			pheader->glc_fb_texturenum[i][0] = pheader->glc_fb_texturenum[i][1] = pheader->glc_fb_texturenum[i][2] = pheader->glc_fb_texturenum[i][3] = fb_texnum;
 
 			pskintype = (daliasskintype_t *)((byte *)(pskintype + 1) + s);
+			pad = s & 3;
 		}
 		else {
 			// animating skin group.  yuck.
 			pskintype++;
 			pinskingroup = (daliasskingroup_t *)pskintype;
-			Mod_CheckAliasData(loadmodel, pinskingroup, 1, sizeof(*pinskingroup), end);
+			Mod_CheckAliasData(loadmodel, pinskingroup, 1, sizeof(*pinskingroup), *end);
 			groupskins = LittleLong(pinskingroup->numskins);
 			if (groupskins < 1) {
 				Host_Error("Mod_LoadAllSkins: Invalid # of skins in group: %d (model %s)\n", groupskins, loadmodel->name);
 			}
 			pinskinintervals = (daliasskininterval_t *)(pinskingroup + 1);
-			Mod_CheckAliasData(loadmodel, pinskinintervals, groupskins, sizeof(*pinskinintervals), end);
+			Mod_CheckAliasData(loadmodel, pinskinintervals, groupskins, sizeof(*pinskinintervals), *end);
 
 			pskintype = (void *)(pinskinintervals + groupskins);
-			Mod_CheckAliasData(loadmodel, pskintype, groupskins, s, end);
+			Mod_CheckAliasData(loadmodel, pskintype, groupskins, s, *end);
 
 			// Skin j is drawn in animation slot j & 3, so only the last four skins are ever drawn.
 			firstskin = groupskins > 4 ? groupskins - 4 : 0;
@@ -239,6 +260,15 @@ void* Mod_LoadAllSkins(model_t* loadmodel, int numskins, daliasskintype_t* pskin
 				pheader->gl_texturenum[i][j & 3] = pheader->gl_texturenum[i][j - k];
 				pheader->glc_fb_texturenum[i][j & 3] = pheader->glc_fb_texturenum[i][j - k];
 			}
+			pad = (groupskins * s) & 3;
+		}
+
+		// Pixels whose size is not a multiple of 4 misalign the int and float fields after them,
+		// so move the rest of the file down over the tail of the pixels, which are no longer needed.
+		if (pad) {
+			memmove((byte *)pskintype - pad, pskintype, *end - (const byte *)pskintype);
+			pskintype = (daliasskintype_t *)((byte *)pskintype - pad);
+			*end -= pad;
 		}
 	}
 	return pskintype;

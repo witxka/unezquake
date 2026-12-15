@@ -2456,32 +2456,10 @@
     },
     "_cl_predict_interp": {
       "default": "0",
-      "desc": "Experimental glide rendering for other players. Requires cl_predict_players 1. Applies to live play and QWD playback; MVD/QTV interpolation is unchanged.",
+      "desc": "Draws other players gliding smoothly towards a predicted position on each server update, instead of jumping to a new prediction every update.",
       "group-id": "21",
-      "type": "integer",
-      "remarks": "Replaces cl_predict_lerp, cl_predict_half and cl_predict_scale for drawn opponents. Movement collision prediction still uses normal prediction. During packet loss, models wait at their last target. The automatic target lead estimates MVDSV timing.",
-      "values": [
-        {
-          "description": "Normal command prediction (default)",
-          "name": "0"
-        },
-        {
-          "description": "Glide to received positions (delays opponent models)",
-          "name": "1"
-        },
-        {
-          "description": "Glide to collision-clipped velocity estimates",
-          "name": "2"
-        }
-      ]
-    },
-    "_cl_predict_interp_shift": {
-      "default": "0",
-      "desc": "Base target lead in milliseconds for _cl_predict_interp 2. Zero estimates it from update timing, server FPS and scoreboard ping, honoring sv_antilag_no_pred. A positive value overrides the base lead. The received state's age (up to 30 ms) is added in either case; total lead is capped at 100 ms.",
-      "group-id": "21",
-      "type": "float",
-      "min-value": 0,
-      "max-value": 100
+      "type": "boolean",
+      "remarks": "Needs cl_predict_players 1. Overrides cl_predict_lerp and cl_predict_scale. Only affects other players, not your own movement. Movement collision prediction still uses normal prediction."
     },
     "cl_predict_lerp": {
       "default": "1",
@@ -2672,8 +2650,8 @@
       ]
     },
     "cl_remote_capabilities": {
-      "default": "+attack,-attack,alias,bf,changing,cmd,color,download,exec,fullserverinfo,impulse,infoset,ktx_infoset,ktx_sinfoset,nextul,on_admin,on_connect,on_connect_ctf,on_connect_ffa,on_enter,on_enter_ctf,on_enter_ffa,on_matchend,on_matchstart,on_observe,on_observe_ctf,on_observe_ffa,on_spec_enter,on_spec_enter_ctf,on_spec_enter_ffa,on_spec_matchend,on_spec_matchstart,on_unadmin,packet,play,rate,reconnect,say,sinfoset,skin,skins,team,tempalias,track,wait",
-      "desc": "This variable controls which commands and variables a server is allowed to execute or set on the client. Input a comma-separated list of commands and variables to toggle access. The default values are adapted for KTX use.",
+      "default": "+attack,-attack,alias,bf,changing,cmd,color,download,exec,fullserverinfo,impulse,infoset,ktx_infoset,ktx_sinfoset,nextul,on_admin,on_connect,on_connect_ctf,on_connect_ffa,on_enter,on_enter_ctf,on_enter_ffa,on_matchend,on_matchstart,on_observe,on_observe_ctf,on_observe_ffa,on_spec_enter,on_spec_enter_ctf,on_spec_enter_ffa,on_spec_matchend,on_spec_matchstart,on_unadmin,packet,play,rate,reconnect,say,sinfoset,skin,skins,team,tempalias,track,v_cshift,wait",
+      "desc": "This variable controls which commands and variables a server is allowed to execute or set on the client. Input a comma-separated list of commands and variables to toggle access. The default values are adapted for KTX use. The list is not applied to a NetQuake mod that runs on the client's own server.",
       "group-id": "9",
       "type": "string"
     },
@@ -2934,6 +2912,13 @@
       "remarks": "Does not change vid_grab_keyboard; operating-system shortcuts may take precedence. Additional Alt, Shift, or Windows modifiers bypass these shortcuts.",
       "type": "boolean"
     },
+    "cl_serverinfo_bytelimit": {
+      "default": "8192",
+      "desc": "Size in bytes of the client's copy of the serverinfo, which holds a string of one character less.",
+      "group-id": "21",
+      "remarks": "At least 512, and not less than the copy holds now; a size that cannot be allocated is refused. Keys of a fullserverinfo string that do not fit are left out, with one line printed for the string; a serverinfo update that does not fit is ignored, with a line printed for each. A server sets the size of its own serverinfo.",
+      "type": "integer"
+    },
     "cl_shownet": {
       "default": "0",
       "desc": "This variable toggles the display of current net info.",
@@ -3117,11 +3102,51 @@
         }
       ]
     },
+    "cl_voip_bitrate": {
+      "default": "24000",
+      "desc": "Bitrate of your voice in bits per second when sending with Opus (6000 - 64000).",
+      "group-id": "32",
+      "type": "integer"
+    },
     "cl_voip_capturingvol": {
-      "default": "0.5",
+      "default": "1",
       "desc": "Volume multiplier applied while capturing, to avoid your audio from being heard by others.",
       "group-id": "32",
       "type": "integer"
+    },
+    "cl_voip_codec": {
+      "default": "1",
+      "desc": "Codec your voice is sent with. Voice from others is played back in either codec.",
+      "group-id": "32",
+      "remarks": "Clients older than Opus support don't hear Opus voice.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Speex",
+          "name": "0"
+        },
+        {
+          "description": "Opus",
+          "name": "1"
+        }
+      ]
+    },
+    "cl_voip_demo_tracked": {
+      "default": "0",
+      "desc": "During MVD and QTV playback, plays team voice only when it was sent to the player you are tracking.",
+      "group-id": "32",
+      "remarks": "Voice sent to everyone, and all voice while not tracking a player, is always played. Demos recorded by a server without the voice receiver fix can carry the wrong receivers.",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "",
+          "name": "false"
+        },
+        {
+          "description": "",
+          "name": "true"
+        }
+      ]
     },
     "cl_voip_demorecord": {
       "default": "1",
@@ -3204,6 +3229,23 @@
       "group-id": "32",
       "remarks": "See cl_voip_showmeter.",
       "type": "integer"
+    },
+    "cl_voip_test": {
+      "default": "0",
+      "desc": "Plays your own voice back to you as others would hear it, without the network delay, to check your microphone level and noise.",
+      "group-id": "32",
+      "remarks": "Works connected or not. Talk with +voip or cl_voip_send as usual; when connected your voice is still sent.",
+      "type": "boolean",
+      "values": [
+        {
+          "description": "",
+          "name": "false"
+        },
+        {
+          "description": "",
+          "name": "true"
+        }
+      ]
     },
     "cl_voip_vad_delay": {
       "default": "0.3",
@@ -6427,6 +6469,27 @@
         {
           "description": "Solid.",
           "name": "1.00"
+        }
+      ]
+    },
+    "gl_turbalpha_usemap": {
+      "default": "1",
+      "desc": "When to use the liquid opacity settings from the map (wateralpha, slimealpha, lavaalpha, telealpha), rather than gl_turbalpha.",
+      "group-id": "51",
+      "remarks": "The server's watervis setting limits the map's values as it limits gl_turbalpha. Only the modern renderer uses the map's values.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Never use map-specific settings",
+          "name": "0"
+        },
+        {
+          "description": "Always use map-specific settings, if specified",
+          "name": "1"
+        },
+        {
+          "description": "Only use map-specific settings in local single-player mode",
+          "name": "2"
         }
       ]
     },
@@ -18717,7 +18780,7 @@
     },
     "sb_nosockraw": {
       "default": "0",
-      "desc": "Disable ICMP pinging in server browser and use UDP QW Ping packet to query servers for their ping (multithreaded).",
+      "desc": "Legacy IPv4 ping setting. The server browser uses QuakeWorld UDP ping for both IPv4 and IPv6.",
       "group-id": "42",
       "type": "boolean",
       "values": [
@@ -18757,19 +18820,19 @@
     },
     "sb_proxinfopersec": {
       "default": "10",
-      "desc": "Number of proxies to contact per second.\nUsed when finding fastest path to a server.",
+      "desc": "Maximum TCP proxy queries per second and, separately, maximum legacy UDP requests per second when finding the fastest route.",
       "group-id": "42",
       "type": "float"
     },
     "sb_proxretries": {
       "default": "3",
-      "desc": "Number of times to attempt contact with a proxy before giving up.",
+      "desc": "Maximum number of legacy UDP pingstatus requests per proxy after TCP fails.",
       "group-id": "42",
       "type": "integer"
     },
     "sb_proxtimeout": {
       "default": "1000",
-      "desc": "Timeout period (in ms) before a proxy connection times out.",
+      "desc": "Time in milliseconds to wait for each legacy UDP pingstatus reply. TCP allows 1500 ms to connect and 3500 ms from the start to receive the complete response header. After the header, incoming data resets a 2000 ms idle timeout, up to 6000 ms total.",
       "group-id": "42",
       "type": "integer"
     },
@@ -20153,6 +20216,7 @@
     },
     "scr_scoreboard_wipeout": {
       "default": "1",
+      "desc": "In wipeout mode, replaces time played with respawn countdowns for dead players or flag icons for living flag carriers.",
       "group-id": "47",
       "type": "boolean",
       "values": [
@@ -21042,12 +21106,33 @@
       "group-id": "43",
       "type": ""
     },
+    "sv_extlimits": {
+      "default": "2",
+      "desc": "Select which maps may use more than 512 entity slots.",
+      "group-id": "43",
+      "remarks": "Applied when a map starts. A NetQuake progs.dat gets at least 8192 slots unless this is 0. Capacities above 2048 require replacement deltas.",
+      "type": "enum",
+      "values": [
+        {
+          "description": "Limit every map and game to 512 slots, for clients without replacement deltas.",
+          "name": "0"
+        },
+        {
+          "description": "Allow up to sv_maxedicts slots on every map; a NetQuake progs.dat gets at least 8192.",
+          "name": "1"
+        },
+        {
+          "description": "QW game code gets up to sv_maxedicts slots on BSP2 and 2PSB maps and 512 on BSP29 and Half-Life maps; a NetQuake progs.dat gets at least 8192 on any map.",
+          "name": "2"
+        }
+      ]
+    },
     "sv_forcenick": {
       "group-id": "43",
       "type": ""
     },
     "sv_forcenqprogs": {
-      "desc": "Force loading of NetQuake progs - if progs.dat (typically from Quake 1 sigle player / mods) is present in the gamedir, it will be preferred over qwprogs.dat and spprogs.dat (QW game mods).",
+      "desc": "Force loading of NetQuake progs - if progs.dat (typically from Quake 1 sigle player / mods) is present in the gamedir, it will be preferred over qwprogs.dat and spprogs.dat (QW game mods).\nWithout it, progs.dat is used when it is the only game code in the game directory. If the game directory has both progs.dat and QuakeWorld game code, progs.dat is used unless the game is deathmatch and the directory was not given with -game on the command line.",
       "group-id": "43",
       "type": "boolean",
       "values": [
@@ -21071,6 +21156,7 @@
       "type": "float"
     },
     "sv_getrealip": {
+      "desc": "Controls the direct UDP address check during signon. 0 disables the check, 1 attempts it, and 2 rejects clients when a required check fails.",
       "group-id": "43",
       "type": ""
     },
@@ -21144,7 +21230,7 @@
       "default": "2048",
       "desc": "Upper limit for entity slots, including the world, from 512 to 32768.",
       "group-id": "43",
-      "remarks": "Applied when a map starts; the game and sv_extlimits can further limit capacity. A finalized capacity above 2048 requires replacement deltas and rejects clients without the paired RD and PEXT_TE_BULLET profile, regardless of sv_pext_replacementdeltas.",
+      "remarks": "Applied when a map starts; the game and sv_extlimits can further limit capacity. A NetQuake progs.dat gets at least 8192 unless sv_extlimits is 0. A finalized capacity above 2048 requires replacement deltas and rejects clients without the paired RD and PEXT_TE_BULLET profile, regardless of sv_pext_replacementdeltas.",
       "type": "integer"
     },
     "sv_maxlogsize": {
@@ -21281,6 +21367,7 @@
       ]
     },
     "sv_progsname": {
+      "desc": "Name, without extension, of the QuakeWorld game code the built-in server loads. It is tried first, then qwprogs.dat and spprogs.dat. A NetQuake progs.dat in the game directory can run instead, see sv_forcenqprogs.",
       "group-id": "43",
       "type": "string"
     },
@@ -21308,7 +21395,26 @@
       "group-id": "43",
       "type": ""
     },
+    "sv_serverinfo_bytelimit": {
+      "default": "8192",
+      "desc": "Size in bytes of the serverinfo, which holds a string of one character less.",
+      "group-id": "43",
+      "remarks": "At least 512, and not less than the serverinfo holds now; a size that cannot be allocated is refused. A key that does not fit is refused when it is set, with a line printed. A client keeps as much of the serverinfo as its own copy holds: this client as much as cl_serverinfo_bytelimit allows, older clients 511 characters.",
+      "type": "integer"
+    },
+    "sv_serverinfo_priority": {
+      "default": "*z_ext,*csprogs,*csprogssize,*csprogsname,deathmatch,status,hostname,map,timelimit,fraglimit,maxclients,maxspectators,maxfps,fpd,teamplay,*admin,*gamedir,*version,*",
+      "desc": "Order of the serverinfo keys in the fullserverinfo string a client or a recording starts with, which holds at most 511 characters, and in the serverinfo line of a status reply.",
+      "group-id": "43",
+      "remarks": "A comma-separated list of keys, earlier ones first. * stands for the star keys the list does not name, and any other key comes after the list; those go in the order they were last set. Keys that do not fit in the string reach a client one by one when it spawns, and a recording right after the string; a status reply leaves out the keys that do not fit in its line.",
+      "type": "string"
+    },
     "sv_serverip": {
+      "group-id": "43",
+      "type": "string"
+    },
+    "sv_serverip6": {
+      "desc": "IPv6 address clients use to answer the realip check, with an optional port in [address]:port form. Defaults to the bound IPv6 game address when usable. Set this when binding to :: and requiring realip checks.",
       "group-id": "43",
       "type": "string"
     },
@@ -21482,6 +21588,12 @@
           "name": "true"
         }
       ]
+    },
+    "sys_nostdout": {
+      "default": "0",
+      "desc": "Suppresses terminal output on standalone servers and POSIX debug clients. The in-game console and log files remain available.",
+      "group-id": "48",
+      "type": "boolean"
     },
     "sys_restart_on_error": {
       "default": "0",
@@ -21879,6 +21991,85 @@
           "name": "16"
         }
       ]
+    },
+    "tp_bestweaponammo": {
+      "default": "rl+lg rl lg sng ssg rockets+cells cells rockets",
+      "desc": "Set the priority for %B/$bestweaponammo. The first matching group wins. Join items with + to require all of them.",
+      "group-id": "49",
+      "remarks": "Use axe, sg, ssg, ng, sng, gl, rl, lg, shells, nails, rockets or cells. Weapons match even with zero ammo. Ammo matches only above zero. If nothing matches, $bestweaponammo returns tp_name_none. Use %ammo in tp_bestweaponammo_format_* for the ammo count.",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_axe": {
+      "default": "",
+      "desc": "Format the axe in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_cells": {
+      "default": "",
+      "desc": "Format cells in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_gl": {
+      "default": "",
+      "desc": "Format the GL in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_lg": {
+      "default": "{&c2aalg:%ammo&cfff}",
+      "desc": "Format the LG in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_nails": {
+      "default": "",
+      "desc": "Format nails in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_ng": {
+      "default": "",
+      "desc": "Format the NG in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_rl": {
+      "default": "{&cf13rl:%ammo&cfff}",
+      "desc": "Format the RL in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_rockets": {
+      "default": "",
+      "desc": "Format rockets in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_sg": {
+      "default": "",
+      "desc": "Format the SG in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_shells": {
+      "default": "",
+      "desc": "Format shells in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_sng": {
+      "default": "",
+      "desc": "Format the SNG in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
+    },
+    "tp_bestweaponammo_format_ssg": {
+      "default": "",
+      "desc": "Format the SSG in %B/$bestweaponammo.",
+      "group-id": "49",
+      "type": "string"
     },
     "tp_forceTriggers": {
       "default": "0",
@@ -22312,6 +22503,12 @@
         }
       ]
     },
+    "tp_pointsilent": {
+      "default": "0",
+      "desc": "Skip say_team messages containing %x, %t, $point or $pointatloc when pointing at nothing.",
+      "group-id": "49",
+      "type": "boolean"
+    },
     "tp_pointtimeout": {
       "default": "15",
       "desc": "Time (in seconds) before the last pointed item (%j) is cleared.",
@@ -22339,6 +22536,12 @@
       "desc": "SoundTrigger like proxys.\nA SoundTrigger must be terminated by either a CR, LF or filter. The .wav extension is not required at the end.\nTrigger is a character before the sound file.\n\nExample:\nfilter #a\nsay_team I'm at %l ~location.wav\"\nsay_team ~location.wav$\\me: I'm at %l #a\"\nsay_team ~location$\\me: I'm at %l #a\"\nsay_team I'm at %l ~location #a\"",
       "group-id": "49",
       "type": "string"
+    },
+    "tp_tooksilent": {
+      "default": "0",
+      "desc": "Skip say_team messages containing %X, %i, $took or $tookatloc when there is no recent pickup.",
+      "group-id": "49",
+      "type": "boolean"
     },
     "tp_tooktimeout": {
       "default": "15",
@@ -23186,7 +23389,7 @@
       "default": "0",
       "desc": "This server-side cvar is mirrored to serverinfo as a hint to clients on whether the server is using the so-called watervised maps.",
       "group-id": "34",
-      "remarks": "It's a bad idea to use watervis 1 if the maps the server is using are not watervised.\nLiquids will appear 'transparent' but you won't be able to see any items/players/etc through it.\nIt is a bad idea anyway because Quake maps were not designed for transparent water (or other liquids); enabling it changes gameplay, decreases fps and produces more network traffic and puts non-GL players at a disadvantage because the software renderer doesn't support transparent water (yet).\nNot saved to config with cfg_save command.",
+      "remarks": "It's a bad idea to use watervis 1 if the maps the server is using are not watervised.\nLiquids will appear 'transparent' but you won't be able to see any items/players/etc through it.\nIt is a bad idea anyway because Quake maps were not designed for transparent water (or other liquids); enabling it changes gameplay, decreases fps and produces more network traffic and puts non-GL players at a disadvantage because the software renderer doesn't support transparent water (yet).\nNot saved to config with cfg_save command.\nStarting a single-player game from the menu or loading a savegame sets it to 1.",
       "type": "boolean",
       "values": [
         {

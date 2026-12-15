@@ -89,9 +89,9 @@ cvar_t  sv_showdrop    = {"sv_showdrop", "0"};
 
 #ifdef SERVERONLY
 #define CHAN_IDENTIFIER(sockType) " [s]"
-#define ShowPacket(src,packet_type) (showpackets.integer == 1 || showpackets.integer == packet_type)
-#define ShowDrop(src) (showdrop.integer)
-#elif CLIENTONLY
+#define ShowPacket(src,packet_type) (showpackets.value == 1 || showpackets.value == packet_type)
+#define ShowDrop(src) (showdrop.value)
+#elif defined(CLIENTONLY)
 #define CHAN_IDENTIFIER(sockType) " [c]"
 #define ShowPacket(src,packet_type) (showpackets.integer == 1 || showpackets.integer == packet_type)
 #define ShowDrop(src) (showdrop.integer)
@@ -122,6 +122,17 @@ static qbool ShowDrop(netsrc_t src)
 
 #define PACKET_SENDING 2
 #define PACKET_RECEIVING 3
+
+static double Netchan_PacketLogTime(void)
+{
+#ifdef SERVERONLY
+	return curtime;
+#else
+	// Keep packet diagnostics out of client print triggers.
+	Print_flags[Print_current] |= PR_TR_SKIP;
+	return cls.demopackettime;
+#endif
+}
 
 /*
 ===============
@@ -266,6 +277,30 @@ qbool Netchan_CanReliable (netchan_t *chan)
 	return Netchan_CanPacket (chan);
 }
 
+// Bytes of unreliable data that the next Netchan_Transmit has room for, after the
+// reliable data it will put in the packet.
+int Netchan_UnreliableRoom(const netchan_t *chan)
+{
+	int room = min(chan->message.maxsize, MAX_MSGLEN);
+
+#ifndef SERVERONLY
+	if (chan->sock == NS_CLIENT) {
+		room -= 2; // qport
+	}
+#endif
+
+	if (!chan->reliable_length) {
+		// a new reliable message goes out
+		room -= chan->message.cursize;
+	}
+	else if (chan->incoming_acknowledged > chan->last_reliable_sequence
+	         && chan->incoming_reliable_acknowledged != chan->reliable_sequence) {
+		// the last one was dropped and is sent again
+		room -= chan->reliable_length;
+	}
+	return max(room, 0);
+}
+
 /*
 ===============
 Netchan_Transmit
@@ -368,11 +403,8 @@ qbool Netchan_Transmit (netchan_t *chan, int length, byte *data)
 #endif
 
 	if (ShowPacket(chan->sock, PACKET_SENDING)) {
-#ifndef SERVERONLY
-		Print_flags[Print_current] |= PR_TR_SKIP;
-#endif
 		Con_Printf ("%.1f --> s=%i(%i) a=%i(%i) %i%s\n"
-		            , cls.demopackettime * 1000, chan->outgoing_sequence
+		            , Netchan_PacketLogTime() * 1000, chan->outgoing_sequence
 		            , send_reliable
 		            , chan->incoming_sequence
 		            , chan->incoming_reliable_sequence
@@ -417,11 +449,8 @@ qbool Netchan_Process (netchan_t *chan)
 	sequence_ack &= ~(1u << 31);
 
 	if (ShowPacket(chan->sock, PACKET_RECEIVING)) {
-#ifndef SERVERONLY
-		Print_flags[Print_current] |= PR_TR_SKIP;
-#endif
 		Con_Printf ("%.1f <-- s=%i(%i) a=%i(%i) %i%s\n"
-		            , cls.demopackettime * 1000, sequence
+		            , Netchan_PacketLogTime() * 1000, sequence
 		            , reliable_message
 		            , sequence_ack
 		            , reliable_ack

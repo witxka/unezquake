@@ -37,14 +37,14 @@ static unsigned char *S_LoadSoundFileData(char *path, int *filesize)
 	if (builtin) {
 		// Built-in assets are stored as const executable data. The old WAV
 		// loader can byte-swap/bias samples in-place, so hand sound loading a
-		// temporary writable copy just like FS_LoadTempFile would.
+		// temporary writable copy just like FS_LoadGameTempFile would.
 		copy = Hunk_TempAlloc(*filesize + 1);
 		memcpy(copy, builtin, *filesize);
 		copy[*filesize] = 0;
 		return copy;
 	}
 
-	return FS_LoadTempFile(path, filesize);
+	return FS_LoadGameTempFile(path, filesize);
 }
 
 #define LINEARUPSCALE(in, inrate, insamps, out, outrate, outlshift, outrshift) \
@@ -798,8 +798,12 @@ sfxcache_t *S_LoadSound (sfx_t *s)
 
 		sf_command(sndfile, SFC_GET_CUE, &sfcues, sizeof(sfcues)) ;
 
-		if (S_FindCuePointSampleLength(sndfile, sfcues.cue_points[0].position, &loop_sample_count)) {
+		// A cue point alone loops from the cue to the end of the data;
+		// a "mark" label only shortens the loop.
+		if ((sf_count_t)sfcues.cue_points[0].sample_offset < sfinfo.frames) {
 			loopstart = sfcues.cue_points[0].sample_offset;
+		}
+		if (loopstart >= 0 && S_FindCuePointSampleLength(sndfile, sfcues.cue_points[0].position, &loop_sample_count)) {
 			if (loopstart + loop_sample_count > sfinfo.frames) {
 				Sys_Error("Sound %s has a bad loop length", s->name);
 			}

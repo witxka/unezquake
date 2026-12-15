@@ -31,6 +31,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "mvd_utils.h"
 #include "r_matrix.h"
 #include "pmove.h"
+#include "csqc_client.h"
 
 #include "r_local.h"
 #include "r_renderer.h"
@@ -252,7 +253,8 @@ cshift_t	cshift_lava = { {255,80,0}, 150 };
 
 cvar_t		gl_cshiftpercent = {"gl_cshiftpercent", "100"};
 float		v_blend[4];		// rgba 0.0 - 1.0
-cvar_t		v_gamma = {"gl_gamma", "1.0"};
+static void V_GammaChanged(cvar_t *var, char *value, qbool *cancel);
+cvar_t		v_gamma = {"gl_gamma", "1.0", 0, V_GammaChanged};
 cvar_t		v_contrast = {"gl_contrast", "1.0"};
 
 void V_ParseDamage (void)
@@ -278,6 +280,12 @@ void V_ParseDamage (void)
 		count = 10;
 
 	cl.faceanimtime = cl.time + 0.2;		// put sbar face into pain frame
+
+	// A nonzero return suppresses the color shift and view kick. Checked after
+	// faceanim, before hurtblur/cshift.
+	if (CSQC_Client_ParseDamage(armor, blood, from)) {
+		return;
+	}
 
 	cl.hurtblur = cl.time + count / 24;		// use hurt motion blur.
 
@@ -319,6 +327,22 @@ void V_ParseDamage (void)
 // disconnect -->
 qbool flashed = false; // it should be used for f_flashout tirgger
 extern cvar_t v_gamma, v_contrast;
+static qbool tf_flash_changing_gamma;
+
+static void V_GammaChanged(cvar_t *var, char *value, qbool *cancel)
+{
+	extern cvar_t vid_software_palette;
+	const char *palette;
+
+	if (!host_everything_loaded || tf_flash_changing_gamma) {
+		return;
+	}
+
+	palette = vid_software_palette.latchedString ? vid_software_palette.latchedString : vid_software_palette.string;
+	if (Q_atoi(palette) == 0) {
+		Com_Printf("%s has no effect unless %s is 1 (hardware gamma is no longer supported).\n", var->name, vid_software_palette.name);
+	}
+}
 
 void V_TF_FlashSettings(qbool flashed)
 {
@@ -338,7 +362,9 @@ void V_TF_FlashSettings(qbool flashed)
 		old_contrast = v_contrast.value;
 
 		// set MTFL flash settings	
+		tf_flash_changing_gamma = true;
 		Cvar_SetValue(&v_gamma, MTFL_FLASH_GAMMA);
+		tf_flash_changing_gamma = false;
 		Cvar_SetValue(&v_contrast, MTFL_FLASH_CONTRAST);
 
 		// made gamma&contrast read only
@@ -347,7 +373,9 @@ void V_TF_FlashSettings(qbool flashed)
 	}
 	else {
 		// restore old settings
+		tf_flash_changing_gamma = true;
 		Cvar_SetValue(&v_gamma, old_gamma);
+		tf_flash_changing_gamma = false;
 		Cvar_SetValue(&v_contrast, old_contrast);
 	}
 }
@@ -517,9 +545,12 @@ void V_CalcPowerupCshift(void)
 	}
 }
 
-void V_CalcBlend (void)
+// Fold the current cshift table into v_blend without decaying it, so it is safe to
+// call more than once per frame. Used by V_CalcBlend and by R_CSQC_ApplyModuleView
+// after V_SetContentsColor updated the contents cshift for the module camera's leaf.
+void V_RecalcBlend(void)
 {
-	float r, g, b, a, a2, t;
+	float r, g, b, a, a2;
 	int j;
 	extern cvar_t gl_polyblend;
 
@@ -531,19 +562,6 @@ void V_CalcBlend (void)
 	}
 	else {
 		V_CalcPowerupCshift ();
-	}
-
-	// drop the damage value
-	t = cls.frametime * 150;
-	cl.cshifts[CSHIFT_DAMAGE].percent -= t;
-	if (cl.cshifts[CSHIFT_DAMAGE].percent <= 0) {
-		cl.cshifts[CSHIFT_DAMAGE].percent = 0;
-	}
-
-	// drop the bonus value
-	cl.cshifts[CSHIFT_BONUS].percent -= cls.frametime * 100;
-	if (cl.cshifts[CSHIFT_BONUS].percent <= 0) {
-		cl.cshifts[CSHIFT_BONUS].percent = 0;
 	}
 
 	for (j = 0; j < NUM_CSHIFTS; j++)	{
@@ -574,6 +592,27 @@ void V_CalcBlend (void)
 	v_blend[2] = b / 255.0;
 	v_blend[3] = a;
 	v_blend[3] = bound(0, v_blend[3], 1);
+}
+
+void V_CalcBlend(void)
+{
+	float t;
+
+	// Decay the damage/bonus flashes; must run exactly once per frame (from
+	// R_SetupFrame, or V_PreRenderView when !ca_active). V_RecalcBlend below may
+	// run again later in the frame when a CSQC camera changes the view contents.
+	t = cls.frametime * 150;
+	cl.cshifts[CSHIFT_DAMAGE].percent -= t;
+	if (cl.cshifts[CSHIFT_DAMAGE].percent <= 0) {
+		cl.cshifts[CSHIFT_DAMAGE].percent = 0;
+	}
+
+	cl.cshifts[CSHIFT_BONUS].percent -= cls.frametime * 100;
+	if (cl.cshifts[CSHIFT_BONUS].percent <= 0) {
+		cl.cshifts[CSHIFT_BONUS].percent = 0;
+	}
+
+	V_RecalcBlend();
 }
 
 void V_AddLightBlend(float r, float g, float b, float a2, qbool suppress_polyblend)
@@ -781,12 +820,56 @@ static int V_CurrentWeaponModel(void)
 
 extern void TP_ParseWeaponModel(model_t *model);
 
+static float v_weaponbob; // the bob the view weapon was last placed with
+
+float V_ViewWeaponBob(void)
+{
+	return v_weaponbob;
+}
+
+// View weapon origin for the current r_refdef.vieworg/viewangles.
+void V_CalcViewWeaponOrigin(float bob, vec3_t origin)
+{
+	extern cvar_t scr_fovmode, scr_newHud;
+	vec3_t forward, right, up;
+
+	AngleVectors(r_refdef.viewangles, forward, right, up);
+	VectorCopy(r_refdef.vieworg, origin);
+
+	VectorMA(origin, bob * 0.4, forward, origin);
+
+	if (r_viewmodeloffset.string[0]) {
+		float offset[3];
+		int size = sizeof(offset) / sizeof(offset[0]);
+
+		ParseFloats(r_viewmodeloffset.string, offset, &size);
+		VectorMA(origin, offset[0], right, origin);
+		VectorMA(origin, -offset[1], up, origin);
+		VectorMA(origin, offset[2], forward, origin);
+	}
+
+	// fudge position around to keep amount of weapon visible roughly equal with different FOV
+	if (!scr_fovmode.value) {
+		if (cl_sbar.value && scr_newHud.value == 0 && scr_viewsize.value == 110) {
+			origin[2] += 1;
+		}
+		else if (cl_sbar.value && scr_newHud.value == 0 && scr_viewsize.value == 100) {
+			origin[2] += 2;
+		}
+		else if (scr_viewsize.value == 90) {
+			origin[2] += 1;
+		}
+		else if (scr_viewsize.value == 80) {
+			origin[2] += 0.5;
+		}
+	}
+}
+
 static void V_AddViewWeapon(float bob)
 {
-	vec3_t forward, right, up;
 	centity_t *cent;
 	int gunmodel = V_CurrentWeaponModel();
-	extern cvar_t scr_fov, scr_fovmode, scr_newHud;
+	extern cvar_t scr_fov;
 
 	cent = CL_WeaponModelForView();
 	if ((unsigned)gunmodel >= MAX_MODELS) {
@@ -810,33 +893,7 @@ static void V_AddViewWeapon(float bob)
 	cent->current.angles[PITCH] = -r_refdef.viewangles[PITCH];
 	cent->current.angles[ROLL] = r_refdef.viewangles[ROLL];
 	//origin
-
-	AngleVectors(r_refdef.viewangles, forward, right, up);
-	VectorCopy(r_refdef.vieworg, cent->current.origin);
-
-	VectorMA(cent->current.origin, bob * 0.4, forward, cent->current.origin);
-
-	if (r_viewmodeloffset.string[0]) {
-		float offset[3];
-		int size = sizeof(offset) / sizeof(offset[0]);
-
-		ParseFloats(r_viewmodeloffset.string, offset, &size);
-		VectorMA(cent->current.origin, offset[0], right, cent->current.origin);
-		VectorMA(cent->current.origin, -offset[1], up, cent->current.origin);
-		VectorMA(cent->current.origin, offset[2], forward, cent->current.origin);
-	}
-
-	// fudge position around to keep amount of weapon visible roughly equal with different FOV
-	if (!scr_fovmode.value) {
-		if (cl_sbar.value && scr_newHud.value == 0 && scr_viewsize.value == 110)
-			cent->current.origin[2] += 1;
-		else if (cl_sbar.value && scr_newHud.value == 0 && scr_viewsize.value == 100)
-			cent->current.origin[2] += 2;
-		else if (scr_viewsize.value == 90)
-			cent->current.origin[2] += 1;
-		else if (scr_viewsize.value == 80)
-			cent->current.origin[2] += 0.5;
-	}
+	V_CalcViewWeaponOrigin(bob, cent->current.origin);
 
 	if (cent->current.modelindex != gunmodel) {
 		cent->frametime = -1;
@@ -861,12 +918,15 @@ static void V_CalcIntermissionRefdef(void)
 
 	// we don't draw weapon in intermission
 	CL_WeaponModelForView()->current.modelindex = 0;
+	v_weaponbob = 0;
 
 	// always idle in intermission
 	old = v_idlescale.value;
 	v_idlescale.value = 1;
 	V_AddIdle ();
 	v_idlescale.value = old;
+
+	CSQC_Client_SnapshotEngineView();
 }
 
 static void V_CalcRefdef(void)
@@ -943,9 +1003,15 @@ static void V_CalcRefdef(void)
 	//VULT CAMERAS
 	CameraUpdate(dead);
 
+	// Apply the module's #303 view properties before V_AddViewWeapon, otherwise the
+	// viewmodel is placed at the engine origin and lags behind the world.
+	CSQC_Client_SnapshotEngineView();
+	CSQC_Client_ApplyViewProps();
+
 	// meag: really viewheight shouldn't be here, but it was incorrectly passed for years instead of bob,
 	//       and so without it the gun is rendered too far forward if e.g. viewheight -6
-	V_AddViewWeapon(bob + height_adjustment);
+	v_weaponbob = bob + height_adjustment;
+	V_AddViewWeapon(v_weaponbob);
 
 #ifdef FTE_PEXT_CSQC
 	CL_EZCSQC_UpdateView();
@@ -1036,17 +1102,20 @@ qbool V_PreRenderView(void)
 				// ignore server limit
 				r_refdef2.max_watervis = 1;
 			}
-			r_refdef2.wateralpha = R_WaterAlpha();  // relies on r_refdef2.max_watervis
+			// these rely on r_refdef2.max_watervis
+			r_refdef2.wateralpha = R_LiquidAlpha(cl.map_wateralpha);
+			r_refdef2.slimealpha = R_LiquidAlpha(cl.map_slimealpha);
+			r_refdef2.lavaalpha = R_LiquidAlpha(cl.map_lavaalpha);
+			r_refdef2.telealpha = R_LiquidAlpha(cl.map_telealpha);
 		}
 
 		// time-savers
 		{
-			extern cvar_t r_drawflat_mode, r_drawflat, r_fastturb, gl_caustics;
+			extern cvar_t r_drawflat_mode, r_drawflat, gl_caustics;
 			extern texture_ref underwatertexture;
 
 			r_refdef2.drawFlatFloors = r_drawflat_mode.integer == 0 && (r_drawflat.integer == 2 || r_drawflat.integer == 1);
 			r_refdef2.drawFlatWalls = r_drawflat_mode.integer == 0 && (r_drawflat.integer == 3 || r_drawflat.integer == 1);
-			r_refdef2.solidTexTurb = (!r_fastturb.integer && r_refdef2.wateralpha == 1);
 
 			r_refdef2.drawCaustics = (R_TextureReferenceIsValid(underwatertexture) && gl_caustics.integer);
 			r_refdef2.drawWorldOutlines = R_DrawWorldOutlines();

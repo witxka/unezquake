@@ -534,6 +534,7 @@ static int CL_WriteSoundListChunk(sizebuf_t *buf, int cursor)
 static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int modelindex, int index)
 {
 	int j;
+	qbool extended = modelindex > 255;
 
 	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
 		const rd_entity_state_t *raw = CL_RD_Static(index);
@@ -546,15 +547,22 @@ static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int mo
 		return;
 	}
 
-	if (modelindex > 255) {
+#ifdef FTE_PEXT_SCALE
+	extended |= ent->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
+		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
+#endif
+	if (extended) {
 		entity_state_t from = { 0 }, to = { 0 };
-		if ((cls.fteprotocolextensions & (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
-				!= (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
+		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
+			|| (modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
 			return;
 		to.number = 1;
 		to.modelindex = modelindex;
 		to.frame = ent->frame;
 		to.skinnum = ent->skinnum;
+#ifdef FTE_PEXT_SCALE
+		to.scale = bound(0, ent->scale * 16, 255);
+#endif
 		VectorCopy(ent->origin, to.origin);
 		VectorCopy(ent->angles, to.angles);
 		MSG_WriteByte(buf, svc_fte_spawnstatic2);
@@ -576,6 +584,7 @@ static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int mo
 static void CL_WriteDemoBaseline(sizebuf_t *buf, int entity, const entity_state_t *state)
 {
 	int j;
+	qbool extended = state->modelindex > 255;
 
 	if (cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) {
 		const rd_client_entity_t *raw = CL_RD_Baseline(entity);
@@ -590,12 +599,16 @@ static void CL_WriteDemoBaseline(sizebuf_t *buf, int entity, const entity_state_
 
 	if ((unsigned)state->modelindex >= MAX_MODELS)
 		return;
-	if (state->modelindex > 255) {
+#ifdef FTE_PEXT_SCALE
+	extended |= state->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
+		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
+#endif
+	if (extended) {
 		entity_state_t from = { 0 }, to;
 		if (!entity)
 			return;
-		if ((cls.fteprotocolextensions & (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
-				!= (FTE_PEXT_SPAWNSTATIC2 | FTE_PEXT_MODELDBL))
+		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
+			|| (state->modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
 			return;
 		to = *state;
 		to.number = entity;
@@ -692,6 +705,49 @@ static int CL_WriteRDCurrentState(qbool mvd, int seq)
 	return seq;
 }
 
+/* Write a startup message and clear the buffer; return the next QWD startup sequence. */
+static int CL_WriteStartupMessage(sizebuf_t *buf, qbool mvd, int seq)
+{
+	if (mvd) {
+		CL_WriteRecordMVDMessage(buf);
+	}
+	else {
+		CL_WriteStartupDemoMessage(buf, seq++);
+	}
+	SZ_Clear(buf);
+	return seq;
+}
+
+/* Write as svc_serverinfo each key that the fullserverinfo string first lacks or holds
+ * with another value; return the next QWD startup sequence. */
+static int CL_WriteStartupServerinfoKeys(sizebuf_t *buf, char *first, qbool mvd, int seq)
+{
+	char key[MAX_INFO_VALUE], value[MAX_INFO_VALUE];
+	const char *s = cl.serverinfo;
+	int size;
+
+	while ((s = Info_NextPair(s, key, value))) {
+		if (!strcmp(value, Info_ValueForKey(first, key))) {
+			continue;
+		}
+		// a later copy of a key that the first copy hides must not replace it on playback
+		if (strcmp(value, Info_ValueForKey(cl.serverinfo, key))) {
+			continue;
+		}
+		size = 1 + (int)strlen(key) + 1 + (int)strlen(value) + 1;
+		if (buf->cursize && buf->cursize + size > MAX_MSGLEN / 2) {
+			seq = CL_WriteStartupMessage(buf, mvd, seq);
+		}
+		MSG_WriteByte(buf, svc_serverinfo);
+		MSG_WriteString(buf, key);
+		MSG_WriteString(buf, value);
+	}
+	if (buf->cursize) {
+		seq = CL_WriteStartupMessage(buf, mvd, seq);
+	}
+	return seq;
+}
+
 //
 // Write startup data to demo (called when demo started and cls.state == ca_active)
 //
@@ -699,6 +755,7 @@ static void CL_WriteStartupData (void)
 {
 	sizebuf_t buf;
 	char buf_data[MAX_MSGLEN * 2], *s;
+	char first[MAX_FULLSERVERINFO_STRING];
 	int n, i, j, seq = 1;
 	entity_t *ent;
 	entity_state_t *es, blankes;
@@ -721,13 +778,17 @@ static void CL_WriteStartupData (void)
 	MSG_WriteByte (&buf, svc_cdtrack);
 	MSG_WriteByte (&buf, 0); // None in demos
 
-	// Send server info string.
+	// Send server info string, cut to what older clients take.
+	Info_PackString (cl.serverinfo, first, sizeof(first), SERVERINFO_PRIORITY);
 	MSG_WriteByte (&buf, svc_stufftext);
-	MSG_WriteString (&buf, va("fullserverinfo \"%s\"\n", cl.serverinfo));
+	MSG_WriteString (&buf, va("fullserverinfo \"%s\"\n", first));
 
 	// Flush the buffer to the demo file and then clear it.
 	CL_WriteStartupDemoMessage (&buf, seq++);
 	SZ_Clear (&buf);
+
+	// Then the keys that did not fit.
+	seq = CL_WriteStartupServerinfoKeys (&buf, first, false, seq);
 
 	//
 	// Write the soundlist.
@@ -1056,6 +1117,7 @@ void CL_WriteMVDStartupData(void)
 {
 	sizebuf_t	buf;
 	unsigned char buf_data[MAX_MSGLEN * 4];
+	char first[MAX_FULLSERVERINFO_STRING];
 	player_info_t *player;
 	entity_state_t *es, blankes;
 	entity_t *ent;
@@ -1128,13 +1190,17 @@ void CL_WriteMVDStartupData(void)
 	MSG_WriteByte (&buf, svc_cdtrack);
 	MSG_WriteByte (&buf, 0); // None in demos.
 
-	// Send server info string.
+	// Send server info string, cut to what older clients take.
+	Info_PackString (cl.serverinfo, first, sizeof(first), SERVERINFO_PRIORITY);
 	MSG_WriteByte (&buf, svc_stufftext);
-	MSG_WriteString (&buf, va("fullserverinfo \"%s\"\n", cl.serverinfo));
+	MSG_WriteString (&buf, va("fullserverinfo \"%s\"\n", first));
 
 	// Flush packet.
 	CL_WriteRecordMVDMessage (&buf);
 	SZ_Clear (&buf);
+
+	// Then the keys that did not fit.
+	CL_WriteStartupServerinfoKeys (&buf, first, true, 0);
 
 	//
 	// Soundlist.
@@ -2344,7 +2410,7 @@ static void CL_WriteDemoPimpMessage(void)
 
 	SZ_Init(&msg, data, sizeof(data));
 	MSG_WriteLong(&msg, cls.netchan.incoming_sequence + 1);
-	MSG_WriteLong(&msg, cls.netchan.incoming_acknowledged | (cls.netchan.incoming_reliable_acknowledged << 31));
+	MSG_WriteLong(&msg, cls.netchan.incoming_acknowledged | ((unsigned)cls.netchan.incoming_reliable_acknowledged << 31));
 	MSG_WriteByte(&msg, svc_print);
 	MSG_WriteByte(&msg, PRINT_HIGH);
 	MSG_WriteString(&msg, EZ_QWD_SIGNOFF);
@@ -3183,7 +3249,7 @@ void CL_CheckQizmoCompletion(void)
 		Sys_remove(tempqwz_name);
 		tempqwz_name[0] = 0;
 
-		data = FS_LoadHeapFile(tempqwd_name, &length);
+		data = FS_LoadOSPathHeapFile(tempqwd_name, &length);
 		if (data == NULL) {
 			Com_Printf("Error: Couldn't open %s\n", tempqwd_name);
 			qwz_playback = false;
@@ -3806,6 +3872,10 @@ static void CL_DemoPlaybackInit(void)
 	// TODO : Make a working check if a demo really is an mvd by its contents that also works on short demos.
 	cls.mvdplayback		= !strcasecmp(COM_FileExtension(cls.demoname), "mvd"); 
 	cls.nqdemoplayback	= !strcasecmp(COM_FileExtension(cls.demoname), "dem");
+#ifdef PROTOCOL_VERSION_FTE
+	// What the user enables now stands in for the offer a connect would make.
+	cls.fteprotocolextensions_offered = CL_SupportedFTEExtensions();
+#endif
 
 	 // Init some buffers for reading.
 	CL_Demo_PB_Init(NULL, 0);
@@ -3886,7 +3956,7 @@ static void CL_StartDemoCommand(void)
 	// Save the name the user specified.
 	real_name = Cmd_Argv(1);
 
-	// Quick check for buffer overrun on COM_StripExtension below...
+	// Leave room for the extension when trying alternate demo formats.
 	if (strlen (real_name) > MAX_OSPATH - 4) {
 		Com_Printf ("Path is too long (%d characters, max is %d)\n", strlen (real_name), MAX_OSPATH - 4);
 		key_dest = failure_dest;
@@ -3924,7 +3994,7 @@ static void CL_StartDemoCommand(void)
 			return;
 		}
 
-		data = FS_LoadHeapFile(tempqwd_name, &length);
+		data = FS_LoadOSPathHeapFile(tempqwd_name, &length);
 		if (data) {
 			playbackfile = FSMMAP_OpenVFS(data, length);
 		}
@@ -3949,9 +4019,11 @@ static void CL_StartDemoCommand(void)
 		}
 
 		for (i = 0; playbackfile == NULL && i < sizeof(demo_file_extensions) / sizeof(demo_file_extensions[0]); ++i) {
-			// Strip the extension from the specified filename and append
-			// the one we're currently checking for.
-			COM_StripExtension(name, name, sizeof(name));
+			// A dot in the directory (including "./") is part of the path.
+			char *dot = strrchr(COM_SkipPathWritable(name), '.');
+			if (dot) {
+				*dot = '\0';
+			}
 			strlcat(name, ".", sizeof(name));
 			strlcat(name, demo_file_extensions[i], sizeof(name));
 
@@ -4058,6 +4130,12 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 	if (fullPath != NULL)
 		*fullPath = fullname;
 
+	// An explicit path selects the file even if demo_dir contains the same name.
+	if (COM_IsAbsolutePath(name) || (name[0] == '.' && IS_SLASH(name[1]))) {
+		strlcpy(fullname, name, sizeof(fullname));
+		return FS_OpenVFS(name, "rb", FS_NONE_OS);
+	}
+
 	// Look for the file in the above directory if it has ../ prepended to the filename.
 	if (!strncmp(name, "../", 3) || !strncmp(name, "..\\", 3))
 	{
@@ -4068,7 +4146,7 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 	{
 		// Search demo on quake file system, even in paks.
 		strlcpy(fullname, name, sizeof(fullname));
-		file = FS_OpenVFS(name, "rb", FS_ANY);
+		file = FS_OpenVFS(name, "rb", FS_GAME);
 	}
 
 	// Look in the demo dir (user specified).
@@ -4078,7 +4156,7 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 		file = FS_OpenVFS(fullname, "rb", FS_NONE_OS);
 	}
 
-	// Check the full system path (Run a demo anywhere on the file system).
+	// Keep loose paths relative to the current directory as a fallback.
 	if (!file)
 	{
 		strlcpy(fullname, name, sizeof(fullname));
@@ -4553,6 +4631,9 @@ void CL_QTVPlay (vfsfile_t *newf, void *buf, int buflen)
 	cls.demoplayback	= true;
 	cls.mvdplayback		= QTV_PLAYBACK;
 	cls.nqdemoplayback	= false;
+#ifdef PROTOCOL_VERSION_FTE
+	cls.fteprotocolextensions_offered = CL_SupportedFTEExtensions();
+#endif
 
 	// Init playback buffers.
 	CL_Demo_PB_Init(buf, buflen);
@@ -4649,6 +4730,7 @@ void CL_QTVPlay_f (void)
 	// Show usage.
 	if (Cmd_Argc() < 2) {
 		Com_Printf("Usage: qtvplay [stream@]hostname[:port] [password]\n");
+		Com_Printf("Use [IPv6]:port for an IPv6 address.\n");
 		return;
 	}
 
@@ -5627,7 +5709,7 @@ qbool CL_Demo_NotForTrackedPlayer(void)
 {
 	int tracknum = Cam_TrackNum();
 
-	if (cls.lasttype == dem_multiple && ((tracknum == -1) || !(cls.lastto & (1 << tracknum))))
+	if (cls.lasttype == dem_multiple && ((tracknum == -1) || !(cls.lastto & (1u << tracknum))))
 		return true;
 	if (cls.lasttype == dem_single && ((tracknum == -1) || (cls.lastto != cl.spec_track)))
 		return true;

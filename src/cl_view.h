@@ -28,8 +28,12 @@ void V_Init (void);
 void V_ParseDamage (void);
 void V_SetContentsColor (int contents);
 void V_CalcBlend (void);
+void V_RecalcBlend(void);
 
 float V_CalcRoll (vec3_t angles, vec3_t velocity);
+
+float V_ViewWeaponBob(void);
+void V_CalcViewWeaponOrigin(float bob, vec3_t origin);
 
 void V_StartPitchDrift (void);
 void V_StopPitchDrift (void);

@@ -36,14 +36,13 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "keys.h"
 
 extern qbool useNewPing;
-int oldPingHost(char *host_to_ping, int count);
+int oldPingHost(const netadr_t *address, int count);
 int oldPingHosts(server_data *servs[], int servsn, int count);
-int PingHost(char *host_to_ping, unsigned short port, int count, int time_out);
-int PingHosts(server_data *servs[], int servsn, int count);
+int PingHost(const netadr_t *address, int count, int time_out);
+void PingHosts(server_data *servs[], int servsn, int count, int family);
 
-extern sem_t serverinfo_semaphore;
 // To prevent several Serverinfo threads to be started at the same time
-static int serverinfo_lock;
+static SDL_atomic_t serverinfo_lock;
 
 typedef struct infohost_s
 {
@@ -51,13 +50,17 @@ typedef struct infohost_s
     int phase;
 } infohost;
 
-int autoupdate_serverinfo = 0;
+static SDL_Thread *autoupdate_thread;
+static SDL_sem *autoupdate_wake;
+static SDL_atomic_t autoupdate_serverinfo;
+static server_data *autoupdate_server;
+static unsigned int autoupdate_generation;
 
-server_data *autoupdate_server;
+#define SERVERINFO_REPLY_SIZE 5000
+#define SERVERINFO_CANCEL_POLL_MS 100
 
 static const char senddata[] = {255, 255, 255, 255, 's','t','a','t','u','s',' ','2','3','\n'};
 
-int server_during_update = 0;
 
 int ReadInt (char *playerinfo, int *i)
 {
@@ -103,6 +106,7 @@ char *ValueForKey(server_data *s, char *k)
 
 void SetPing(server_data *s, int ping)
 {
+	SB_ServerList_Lock();
     if (ping < 0)
         strlcpy (s->display.ping, "n/a", sizeof (s->display.ping));
     else
@@ -111,6 +115,7 @@ void SetPing(server_data *s, int ping)
     s->ping = ping;
 	
 	SB_Server_SetBestPing(s, -1);
+	SB_ServerList_Unlock();
 }
 
 void SB_Server_SetBestPing(server_data *s, int bestping)
@@ -284,7 +289,9 @@ void Parse_Serverinfo(server_data *s, char *info)
     }
 
     // fill-in display
+	SB_ServerList_Lock();
 	s->qwfwd = SB_IsServerQWfwd(s);
+	SB_ServerList_Unlock();
 
     tmp = ValueForKey(s, "hostname");
     if (tmp != NULL)
@@ -329,95 +336,122 @@ void Parse_Serverinfo(server_data *s, char *info)
         snprintf(s->display.players, sizeof (s->display.players), "%2d/%-2s", i, tmp==NULL ? "" : tmp);
 }
 
+static qbool SB_ReceiveServerInfo(const netadr_t *address, char *answer, qbool cancellable)
+{
+	struct sockaddr_storage server;
+	socklen_t address_size = NetadrToSockadr(address, &server);
+	socket_t sock = UDP_OpenSocketForFamily(server.ss_family, PORT_ANY);
+	int remaining_ms, received = 0;
+	double deadline;
+
+	if (sock == INVALID_SOCKET)
+		return false;
+
+	// A connected UDP socket only receives replies from this server.
+	if (connect(sock, (struct sockaddr *)&server, address_size) == SOCKET_ERROR ||
+	    send(sock, senddata, sizeof(senddata), 0) == SOCKET_ERROR) {
+		closesocket(sock);
+		return false;
+	}
+
+	remaining_ms = (int)(1.5 * max(0, sb_infotimeout.value));
+	deadline = cancellable ? Sys_DoubleTime() + remaining_ms / 1000.0 : 0;
+	do {
+		const int wait_ms = cancellable ? min(remaining_ms, SERVERINFO_CANCEL_POLL_MS) : remaining_ms;
+		struct timeval timeout = {wait_ms / 1000, (wait_ms % 1000) * 1000};
+		fd_set reads;
+		int ready;
+
+		if (cancellable && !SDL_AtomicGet(&autoupdate_serverinfo))
+			break;
+
+		FD_ZERO(&reads);
+		FD_SET(sock, &reads);
+		ready = select(sock + 1, &reads, NULL, NULL, &timeout);
+		if (ready > 0)
+			received = recv(sock, answer, SERVERINFO_REPLY_SIZE, 0);
+		if (ready || !cancellable)
+			break;
+
+		remaining_ms = (int)ceil((deadline - Sys_DoubleTime()) * 1000.0);
+	} while (remaining_ms > 0);
+
+	closesocket(sock);
+	if (received <= 0 || received >= SERVERINFO_REPLY_SIZE)
+		return false;
+
+	answer[received] = 0;
+	return true;
+}
+
+static void SB_ApplyServerInfo(server_data *serv, char *answer)
+{
+	Reset_Server(serv);
+	Parse_Serverinfo(serv, answer);
+}
+
 void GetServerInfo(server_data *serv)
 {
-    socket_t newsocket;
-    struct sockaddr_storage server;
-    int ret;
-    char answer[5000];
-    fd_set fd;
-    struct timeval tv;
+	char answer[SERVERINFO_REPLY_SIZE];
 
-    // so we have a socket
-    newsocket = UDP_OpenSocket(PORT_ANY);
-    NetadrToSockadr (&(serv->address), &server);
+	if (!SB_ReceiveServerInfo(&serv->address, answer, false))
+		return;
 
-    // send status request
-    ret = sendto (newsocket, senddata, sizeof(senddata), 0,
-                  (struct sockaddr *)&server, sizeof(server) );
-
-    if (ret == -1)
-        return;
-
-    //fd.fd_count = 1;
-    //fd.fd_array[0] = newsocket;
-    FD_ZERO(&fd);
-    FD_SET(newsocket, &fd);
-    tv.tv_sec = 0;
-    tv.tv_usec = 1000 * 1.5 * sb_infotimeout.value; // multiply timeout by 1.5
-    ret = select(newsocket+1, &fd, NULL, NULL, &tv);
-
-    // get answer
-    if (ret > 0)
-        ret = recvfrom (newsocket, answer, 5000, 0, NULL, NULL);
-
-    if (ret > 0  &&  ret < 5000)
-    {
-        answer[ret] = 0;
-        server_during_update = 1;
-        Reset_Server(serv);
-        Parse_Serverinfo(serv, answer);
-        server_during_update = 0;
-    }
-    closesocket(newsocket);
+	if (serverinfo_semaphore)
+		SDL_SemWait(serverinfo_semaphore);
+	SB_ApplyServerInfo(serv, answer);
+	if (serverinfo_semaphore)
+		SDL_SemPost(serverinfo_semaphore);
 }
 
 //
 // Gets multiple server info simultaneously
 //
 
-int GetServerInfosProc(void * lpParameter)
+static void GetServerInfos(server_data *servs[], int servsn, int family)
 {
     infohost *hosts;   // 0 if not sent yet, -1 if data read
     double interval, lastsenttime;
 
     socket_t newsocket;
     struct sockaddr_storage dest;
-    int ret, i;
+    int ret, i, total, unanswered = 0;
     fd_set fd;
     struct timeval timeout;
 
     if (abort_ping)
-        return 0;
+        return;
 
-    // so we have a socket
-    newsocket = UDP_OpenSocket(PORT_ANY);
+    newsocket = UDP_OpenSocketForFamily(family, PORT_ANY);
+    if (newsocket == INVALID_SOCKET) {
+        for (i = 0; i < servsn; i++) {
+            Reset_Server(servs[i]);
+            SetPing(servs[i], -1);
+        }
+        return;
+    }
 
-    hosts = (infohost *) Q_malloc (serversn * sizeof(infohost));
-    for (i=0; i < serversn; i++)
+    hosts = (infohost *) Q_malloc (servsn * sizeof(infohost));
+    for (i=0; i < servsn; i++)
     {
         hosts[i].phase = 0;
         hosts[i].lastsenttime = -1000;
-        Reset_Server(servers[i]);
+        Reset_Server(servs[i]);
 
-        // do not update dead servers
-		if (servers[i]->ping < 0) {
-            hosts[i].phase = -1;//(int)sb_inforetries.value;
-		}
-		// do not update too distant servers
-		else if (sb_hidehighping.integer && servers[i]->ping > sb_pinglimit.integer) {
-			hosts[i].phase = -1;
-		}
+        if (servs[i]->ping < 0 ||
+            (sb_hidehighping.integer && servs[i]->ping > sb_pinglimit.integer))
+            hosts[i].phase = -1;
+        else
+            unanswered++;
     }
 
-    interval = (1000.0 / sb_infospersec.value) / 1000;
+    total = unanswered;
+    interval = 1.0 / max(1, sb_infospersec.value);
     lastsenttime = Sys_DoubleTime() - interval;
-    timeout.tv_sec = 0;
-    timeout.tv_usec = (long)(interval * 1000.0 * 1000.0 / 2);
 
     ping_pos = 0;
 
-    while (1  &&  !abort_ping)
+    while (unanswered && !abort_ping)
     {
         int index = -1;
         double time = Sys_DoubleTime();
@@ -425,12 +459,11 @@ int GetServerInfosProc(void * lpParameter)
         // if it is time to send next request
         if (time > lastsenttime + interval)
         {
-            int finished = 0;
-            int to_ask = 0;
+            int finished = total - unanswered;
             int phase = (int)(sb_inforetries.value);
 
             // find next server to ask
-            for (i=0; i < serversn; i++)
+            for (i=0; i < servsn; i++)
             {
                 if (hosts[i].phase < phase  &&  hosts[i].phase >= 0  &&
                     time > hosts[i].lastsenttime + (sb_infotimeout.value / 1000))
@@ -441,13 +474,8 @@ int GetServerInfosProc(void * lpParameter)
 
                 if (hosts[i].phase >= (int)sb_inforetries.value)
                     finished++;
-                else
-                    if (hosts[i].phase >= 0)
-                        to_ask++;
             }
-            //ping_pos = finished / (double)serversn;
-            ping_pos = (finished+to_ask <= 0) ? 0 :
-            finished / (double)(finished+to_ask);
+            ping_pos = finished / (double)total;
         }
 
         // check if we should finish
@@ -458,99 +486,90 @@ int GetServerInfosProc(void * lpParameter)
         // send status request
         if (index >= 0)
         {
+            socklen_t address_size = NetadrToSockadr(&servs[index]->address, &dest);
             hosts[index].phase ++;
             hosts[index].lastsenttime = time;
             lastsenttime = time;
 
-            NetadrToSockadr (&(servers[index]->address), &dest);
-
-            ret = sendto (newsocket, senddata, sizeof(senddata), 0,
-                          (struct sockaddr *)&dest, sizeof(*(struct sockaddr *)&dest));
-            if(ret < 0)
-            {
-                Com_DPrintf("sendto() gave errno = %d : %s\n", errno, strerror(errno));
-            }
-            if (ret == -1)
-                ;//return;
-
-            // requests_sent++;
-            // ping_pos = requests_total <= 0 ? 0 : requests_sent / (double)requests_total;
+            ret = sendto(newsocket, senddata, sizeof(senddata), 0, (struct sockaddr *)&dest, address_size);
+            if (ret == SOCKET_ERROR)
+                Com_DPrintf("Server status sendto: %d\n", qerrno);
         }
 
-        // check if answer arrived and decode it
-        //fd.fd_count = 1;
-        //fd.fd_array[0] = newsocket;
         FD_ZERO(&fd);
         FD_SET(newsocket, &fd);
-
-        ret = select(newsocket+1, &fd, NULL, NULL, &timeout);
+        timeout.tv_sec = 0;
+        timeout.tv_usec = (long)(interval * 1000000.0 / 2);
+        ret = select(newsocket + 1, &fd, NULL, NULL, &timeout);
         if (ret < 1)
-        {
-            Com_DPrintf("select() gave errno = %d : %s\n", errno, strerror(errno));
-        }
+            continue;
 
-        if (FD_ISSET(newsocket, &fd))
         {
             struct sockaddr_storage hostaddr;
             netadr_t from;
-            int i;
+            socklen_t address_size = sizeof(hostaddr);
             char answer[5000];
-            answer[0] = 0;
 
-            i = sizeof(hostaddr);
-            ret = recvfrom (newsocket, answer, 5000, 0, (struct sockaddr *)&hostaddr, (socklen_t *)&i);
-            answer[max(0, min(ret, 4999))] = 0;
+            ret = recvfrom(newsocket, answer, sizeof(answer) - 1, 0, (struct sockaddr *)&hostaddr, &address_size);
 
             if (ret > 0)
             {
+                answer[ret] = 0;
                 SockadrToNetadr (&hostaddr, &from);
 
-                for (i=0; i < serversn; i++)
-                    if (from.ip[0] == servers[i]->address.ip[0] &&
-                        from.ip[1] == servers[i]->address.ip[1] &&
-                        from.ip[2] == servers[i]->address.ip[2] &&
-                        from.ip[3] == servers[i]->address.ip[3] &&
-                        from.port == servers[i]->address.port)
+                for (i=0; i < servsn; i++)
+                    if (hosts[i].phase > 0 && NET_CompareAdr(from, servs[i]->address))
                     {
-                        hosts[i].phase = (int)sb_inforetries.value;
-                        Parse_Serverinfo(servers[i], answer);
+                        hosts[i].phase = -1;
+                        unanswered--;
+                        Parse_Serverinfo(servs[i], answer);
                         break;
                     }
             }
         }
     }
 
-    // reset pings to 999 if server didn't answer
-    for (i=0; i < serversn; i++)
-        if (servers[i]->keysn <= 0)
-            SetPing(servers[i], -1);
+    // Mark servers that did not answer the status request as unreachable.
+    for (i=0; i < servsn; i++)
+        if (servs[i]->keysn <= 0)
+            SetPing(servs[i], -1);
 
     closesocket(newsocket);
     Q_free(hosts);
-
-    return 0;
 }
 
 void GetServerPing(server_data *serv)
 {
-    int p;
-    char buf[32];
-    snprintf (buf, sizeof (buf), "%d.%d.%d.%d",
-        serv->address.ip[0],
-        serv->address.ip[1],
-        serv->address.ip[2],
-        serv->address.ip[3]);
+    int count = bound(1, sb_pings.integer, 10);
+    int ping;
 
-    p = useNewPing
-			// new ping = UPD QW Packet
-			? PingHost(buf, serv->address.port, (int)max(1, min(sb_pings.value, 10)), sb_pingtimeout.value)
-			// old ping = ICMP PING Packet
-			: oldPingHost(buf, (int)max(1, min(sb_pings.value, 10)));
-    
-	if (p)
-        SetPing(serv, p-1);
+    if (useNewPing || serv->address.type == NA_IPV6)
+        ping = PingHost(&serv->address, count, sb_pingtimeout.value);
     else
-        SetPing(serv, p-1);
+        ping = oldPingHost(&serv->address, count) - 1;
+
+    SetPing(serv, ping);
+}
+
+static void RefreshServerFamily(netadrtype_t type, qbool ping)
+{
+    server_data *servs[MAX_SERVERS];
+    int family = type == NA_IPV6 ? AF_INET6 : AF_INET;
+    int i, count = 0;
+
+    for (i = 0; i < serversn; i++) {
+        if (servers[i]->address.type == type)
+            servs[count++] = servers[i];
+    }
+    if (!count || abort_ping)
+        return;
+
+    if (!ping)
+        GetServerInfos(servs, count, family);
+    else if (type == NA_IP && !useNewPing)
+        oldPingHosts(servs, count, sb_pings.integer);
+    else
+        PingHosts(servs, count, sb_pings.integer, family);
 }
 
 int GetServerPingsAndInfosProc(void * lpParameter)
@@ -569,20 +588,15 @@ int GetServerPingsAndInfosProc(void * lpParameter)
 		}
 
 		SB_Sources_Update(true);
-		if (useNewPing) {
-			// New Ping = UPD QW Packet ping using 2 threads (sender and receiver)
-			PingHosts(servers, serversn, sb_pings.integer);
-		}
-		else {
-			// Old Ping = ICMP PING Packet using single thread
-			oldPingHosts(servers, serversn, sb_pings.integer );	
-		}
+		RefreshServerFamily(NA_IP, true);
+		RefreshServerFamily(NA_IPV6, true);
 	}
 
     if (!abort_ping)
     {
         ping_phase = 2;
-        GetServerInfosProc(NULL);
+        RefreshServerFamily(NA_IP, false);
+        RefreshServerFamily(NA_IPV6, false);
     }
 
     /*
@@ -594,30 +608,36 @@ int GetServerPingsAndInfosProc(void * lpParameter)
     rebuild_all_players = 1;
     ping_phase = 0;
 
-	sb_queuedtriggers |= SB_TRIGGER_REFRESHDONE;
+	SB_QueueTrigger(SB_TRIGGER_REFRESHDONE);
 
 	if (sb_listcache.integer) {
 		SB_Serverlist_Serialize_f();
 	}
 
+	// Publish the build request before allowing another refresh.
 	if (sb_findroutes.integer && (full || !SB_PingTree_Built())) {
-		SB_PingTree_Build();
+		SB_PingTree_RequestBuild();
 	}
 
-	serverinfo_lock = 0;
+	SDL_AtomicSet(&serverinfo_lock, 0);
     return 0;
+}
+
+qbool SB_ServerInfo_IsRefreshing(void)
+{
+	return SDL_AtomicGet(&serverinfo_lock);
 }
 
 void GetServerPingsAndInfos(int full)
 {
-	if (serverinfo_lock || SB_PingTree_IsBuilding()) {
+	if (SB_ServerInfo_IsRefreshing() || SB_PingTree_IsBuilding()) {
 		Com_Printf("Server list refresh is still pending\n");
 		return;
 	}
 
-	serverinfo_lock = 1;
+	SDL_AtomicSet(&serverinfo_lock, 1);
 
-	if (rebuild_servers_list)
+	if (SDL_AtomicGet(&rebuild_servers_list))
 		Rebuild_Servers_List();
 
 	if (rebuild_all_players  &&  show_serverinfo == NULL)
@@ -634,6 +654,7 @@ void GetServerPingsAndInfos(int full)
 
 	if (Sys_CreateDetachedThread (GetServerPingsAndInfosProc, (void *)(uintptr_t)full) < 0) {
 		Com_Printf("Failed to create GetServerPingsAndInfosProc thread\n");
+		SDL_AtomicSet(&serverinfo_lock, 0);
 	}
 }
 
@@ -650,11 +671,36 @@ void GetServerPingsAndInfos_f(void)
 // autoupdate serverinfo
 //
 
-int AutoupdateProc(void * lpParameter)
+static void SB_RefreshLiveServerInfo(void)
+{
+	char answer[SERVERINFO_REPLY_SIZE];
+	netadr_t address;
+	unsigned int generation;
+
+	SDL_SemWait(serverinfo_semaphore);
+	if (!autoupdate_server || !SDL_AtomicGet(&autoupdate_serverinfo)) {
+		SDL_SemPost(serverinfo_semaphore);
+		return;
+	}
+	address = autoupdate_server->address;
+	generation = autoupdate_generation;
+	SDL_SemPost(serverinfo_semaphore);
+
+	// The UI can draw or change servers while the network request is pending.
+	if (!SB_ReceiveServerInfo(&address, answer, true))
+		return;
+
+	SDL_SemWait(serverinfo_semaphore);
+	if (generation == autoupdate_generation && SDL_AtomicGet(&autoupdate_serverinfo))
+		SB_ApplyServerInfo(autoupdate_server, answer);
+	SDL_SemPost(serverinfo_semaphore);
+}
+
+static int AutoupdateProc(void *unused)
 {
     double lastupdatetime = -1;
 
-    while (autoupdate_serverinfo)
+    while (SDL_AtomicGet(&autoupdate_serverinfo))
     {
         double time = Sys_DoubleTime();
 
@@ -662,32 +708,50 @@ int AutoupdateProc(void * lpParameter)
             time >= lastupdatetime + sb_liveupdate.integer  &&
             key_dest == key_menu /* todo: add "on server list tab" condition here */)
         {
-            server_data *serv;
-			
-			Sys_SemWait(&serverinfo_semaphore);
-			serv = autoupdate_server;
-			if (serv != NULL)
-            {
-                GetServerInfo(serv);
-                lastupdatetime = time;
-            }
-			Sys_SemPost(&serverinfo_semaphore);
+			SB_RefreshLiveServerInfo();
+			lastupdatetime = time;
 		}
 		
-		Sys_MSleep(1000); // we don't need nor allow updates faster than 1 second anyway
+		SDL_SemWaitTimeout(autoupdate_wake, 1000);
     }
     return 0;
 }
 
 void Start_Autoupdate(server_data *s)
 {
-    autoupdate_server = s;
-    if (Sys_CreateDetachedThread(AutoupdateProc, (void *) s) < 0) {
-	    Com_Printf("Failed to create AutoupdateProc thread\n");
-    }
+	autoupdate_wake = SDL_CreateSemaphore(0);
+	if (!autoupdate_wake) {
+		Com_Printf("Failed to create server info wake semaphore\n");
+		return;
+	}
+
+	autoupdate_server = s;
+	SDL_AtomicSet(&autoupdate_serverinfo, 1);
+	autoupdate_thread = SDL_CreateThread(AutoupdateProc, "server info", NULL);
+	if (!autoupdate_thread) {
+		SDL_AtomicSet(&autoupdate_serverinfo, 0);
+		SDL_DestroySemaphore(autoupdate_wake);
+		autoupdate_wake = NULL;
+		Com_Printf("Failed to create AutoupdateProc thread\n");
+	}
+}
+
+void Stop_Autoupdate(void)
+{
+	if (autoupdate_thread) {
+		SDL_AtomicSet(&autoupdate_serverinfo, 0);
+		SDL_SemPost(autoupdate_wake);
+		SDL_WaitThread(autoupdate_thread, NULL);
+		autoupdate_thread = NULL;
+		SDL_DestroySemaphore(autoupdate_wake);
+		autoupdate_wake = NULL;
+	}
 }
 
 void Alter_Autoupdate(server_data *s)
 {
-    autoupdate_server = s;
+	SDL_SemWait(serverinfo_semaphore);
+	autoupdate_server = s;
+	autoupdate_generation++;
+	SDL_SemPost(serverinfo_semaphore);
 }

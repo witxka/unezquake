@@ -58,8 +58,6 @@ cvar_t	sys_restart_on_error = {"sys_restart_on_error", "0"};
 cvar_t  sv_mod_extensions = { "sv_mod_extensions", "2", CVAR_ROM };
 
 #ifdef SERVERONLY
-cvar_t  sys_simulation = { "sys_simulation", "0" };
-cvar_t	developer = {"developer", "0"};		// show extra messages
 cvar_t	version = {"version", "", CVAR_ROM};
 #endif
 
@@ -140,8 +138,27 @@ cvar_t	pausable = {"pausable", "0"};
 cvar_t	sv_maxrate = {"sv_maxrate", "0"};
 cvar_t	sv_getrealip = {"sv_getrealip", "1"};
 cvar_t	sv_serverip = {"sv_serverip", ""};
+cvar_t	sv_serverip6 = {"sv_serverip6", ""};
 cvar_t	sv_forcespec_onfull = {"sv_forcespec_onfull", "2"};
 cvar_t	sv_maxdownloadrate = {"sv_maxdownloadrate", "0"};
+cvar_t	sv_idlesleep = {"sv_idlesleep", "0"};
+cvar_t	sv_serverinfo_priority = {"sv_serverinfo_priority", SERVERINFO_PRIORITY};
+
+static void OnChange_sv_serverinfo_bytelimit(cvar_t *var, char *value, qbool *cancel)
+{
+	*cancel = !Info_ResizeServerinfo(&svs.info, &svs.info_size, var->name, value);
+}
+static cvar_t sv_serverinfo_bytelimit = {"sv_serverinfo_bytelimit", SERVERINFO_BYTELIMIT, CVAR_NOTFROMSERVER, OnChange_sv_serverinfo_bytelimit};
+
+#ifdef SV_HAS_BROADCAST
+#ifdef SERVERONLY
+#define SV_BROADCAST_DEFAULT "1"
+#else
+#define SV_BROADCAST_DEFAULT "0"
+#endif
+cvar_t	sv_broadcast_enabled = {"sv_broadcast_enabled", SV_BROADCAST_DEFAULT, CVAR_NOTFROMSERVER, SV_BroadcastEnabledOnChange};
+cvar_t	sv_broadcast_sender_validation_enabled = {"sv_broadcast_sender_validation_enabled", "1", CVAR_NOTFROMSERVER};
+#endif
 
 cvar_t  sv_loadentfiles = {"sv_loadentfiles", "1"}; //loads .ent files by default if there
 cvar_t  sv_loadentfiles_dir = {"sv_loadentfiles_dir", ""}; // check for .ent file in maps/sv_loadentfiles_dir first then just maps/
@@ -171,7 +188,11 @@ cvar_t	coop = {"coop", "0"}; // dont delete this variable - it used by mods
 
 cvar_t	sv_paused = {"sv_paused", "0", CVAR_ROM};
 
-cvar_t	hostname = {"hostname", "unnamed", CVAR_SERVERINFO};
+cvar_t	hostname = {"hostname", "unnamed", CVAR_SERVERINFO}; // example: "QUAKE.SE KTX:28501"
+cvar_t	hostport = {"hostport", "", CVAR_SERVERINFO}; // example: "quake.se:28501"
+cvar_t	countrycode = {"countrycode", "", CVAR_SERVERINFO}; // example: "se"
+cvar_t	city = {"city", "", CVAR_SERVERINFO}; // example: "Stockholm"
+cvar_t	coords = {"coords", "", CVAR_SERVERINFO}; // example: "59.3327,18.0656"
 
 cvar_t sv_forcenick = {"sv_forcenick", "0"}; //0 - don't force; 1 - as login;
 cvar_t sv_registrationinfo = {"sv_registrationinfo", ""}; // text shown before "enter login"
@@ -209,6 +230,34 @@ static void OnChange_maxedicts(cvar_t *var, char *value, qbool *cancel)
 }
 cvar_t sv_maxedicts = {"sv_maxedicts", "2048", CVAR_NONE, OnChange_maxedicts};
 
+/* Floor for a NetQuake progs.dat: QuakeSpasm's max_edicts default, which
+ * the quake.rc of large mods also sets. */
+#define SV_NQPROGS_MIN_EDICTS 8192
+
+/*
+Entity capacity of the map being spawned, from sv_maxedicts and sv_extlimits.
+Before the map is loaded (map_loaded false) it is the most the map can get, so
+the progs can allocate their edicts; afterwards the BSP version is known and
+the legacy clamps apply. A NetQuake progs.dat gets at least
+SV_NQPROGS_MIN_EDICTS whatever the BSP version, which also selects replacement
+deltas; sv_extlimits 0 keeps every game at MAX_EDICTS_SAFE.
+*/
+int SV_MapEdictCapacity(qbool map_loaded)
+{
+	int capacity = (int)sv_maxedicts.value;
+
+	if (sv_extlimits.value == 0) {
+		return map_loaded ? MAX_EDICTS_SAFE : capacity;
+	}
+	if (pr_nqprogs) {
+		return max(capacity, SV_NQPROGS_MIN_EDICTS);
+	}
+	if (map_loaded && sv_extlimits.value == 2 && sv_bspversion.value < 2) {
+		return MAX_EDICTS_SAFE;
+	}
+	return capacity;
+}
+
 /* The finalized map limit, not current occupancy, determines wire eligibility. */
 qbool SV_EntityCapacityRequiresRD(void)
 {
@@ -228,6 +277,11 @@ cvar_t sv_pext_replacementdeltas = {"sv_pext_replacementdeltas", "0", CVAR_NONE,
 
 #if defined(FTE_PEXT_TRANS)
 cvar_t sv_pext_ezquake_verfortrans = {"pext_ezquake_verfortrans", "7814", CVAR_NONE};
+#endif
+
+#ifdef SV_HAS_CSQC
+cvar_t sv_csqc_progname = { "sv_csqc_progname", "csprogs.dat" };
+cvar_t sv_csqcdebug = { "sv_csqcdebug", "0", CVAR_NONE };
 #endif
 
 qbool sv_error = false;
@@ -286,7 +340,7 @@ void SV_Shutdown (char *finalmsg)
 		if (sv.mvdrecording)
 			SV_MVDStop_f();
 
-#ifndef SERVER_ONLY
+#ifndef SERVERONLY
 		NET_CloseServer ();
 #endif
 
@@ -302,20 +356,15 @@ void SV_Shutdown (char *finalmsg)
 	sv.state = ss_dead;
 #ifndef SERVERONLY
 	com_serveractive = false;
-	{
-		extern  ctxinfo_t _localinfo_;
-
-		Info_RemoveAll(&_localinfo_);
-		for (i = 0; i < MAX_CLIENTS; ++i) {
-			Info_RemoveAll(&svs.clients[i]._userinfo_ctx_);
-			Info_RemoveAll(&svs.clients[i]._userinfoshort_ctx_);
-		}
-	}
 #endif
 
+	Info_RemoveAll(&_localinfo_);
 	for (i = 0; i < MAX_CLIENTS; ++i) {
+		Info_RemoveAll(&svs.clients[i]._userinfo_ctx_);
+		Info_RemoveAll(&svs.clients[i]._userinfoshort_ctx_);
 		SV_RD_ClearClient(&svs.clients[i]);
 		SV_ClearEntityHistory(&svs.clients[i]);
+		SV_ClearServerinfoQueue(&svs.clients[i].serverinfo_queue);
 	}
 	memset (svs.clients, 0, sizeof(svs.clients));
 	svs.lastuserid = 0;
@@ -341,10 +390,14 @@ void SV_Error (char *error, ...)
 	vsnprintf (string, sizeof (string), error, argptr);
 	va_end (argptr);
 
+#ifdef SERVERONLY
+	Sys_Error("SV_Error: %s", string);
+#else
 	SV_Shutdown (va ("SV_Error: %s\n", string));
 
 	Host_EndGame();
 	Host_Error("SV_Error: %s", string);
+#endif
 }
 
 static void SV_FreeHeadDelayedPacket(client_t *cl) {
@@ -409,6 +462,7 @@ void SV_DropClient(client_t* drop)
 {
 	SV_RD_ClearClient(drop);
 	SV_ClearEntityHistory(drop);
+	SV_ClearServerinfoQueue(&drop->serverinfo_queue);
 	//bliP: cuff, mute ->
 	SV_SavePenaltyFilter (drop, ft_mute, drop->lockedtill);
 	SV_SavePenaltyFilter (drop, ft_cuff, drop->cuff_time);
@@ -469,11 +523,26 @@ void SV_DropClient(client_t* drop)
 	drop->edict->v->frags = 0.0;
 	drop->name[0] = 0;
 
+#ifdef SV_HAS_CSQC
+	drop->csqcactive = false;
+	if (drop->pendingcsqcbits)
+	{
+		Q_free(drop->pendingcsqcbits);
+		drop->pendingcsqcbits = NULL;
+	}
+	drop->max_net_ents = 0;
+	{
+		int si;
+		for (si = 0; si < MAX_SV_STATS; si++)
+			Q_free(drop->statss[si]);	// free cached string stats
+	}
+#endif
+
 	Info_RemoveAll(&drop->_userinfo_ctx_);
 	Info_RemoveAll(&drop->_userinfoshort_ctx_);
 
-	// send notification to all remaining clients
-	SV_FullClientUpdate(drop, &sv.reliable_datagram);
+	// send notification to all remaining clients at the end of the frame
+	drop->sendinfo = true;
 }
 
 
@@ -501,7 +570,8 @@ int SV_CalcPing (client_t *cl)
 	count = 0;
 #ifdef USE_PR2
 	if (cl->isBot) {
-		return 10;
+		const char *botskill = Info_Get(&cl->_userinfo_ctx_, "*skill");
+		return strlen(botskill) > 0 ? atoi(botskill) : 10;
 	}
 #endif
 	for (frame = cl->frames, i=0 ; i<UPDATE_BACKUP ; i++, frame++)
@@ -569,18 +639,14 @@ Writes all update values to a client's reliable stream
 */
 void SV_FullClientUpdateToClient (client_t *client, client_t *cl)
 {
-	char info[MAX_EXT_INFO_STRING];
+	byte data[MAX_MSGLEN];
+	sizebuf_t msg;
 
-	Info_ReverseConvert(&client->_userinfoshort_ctx_, info, sizeof(info));
+	SZ_Init(&msg, data, sizeof(data));
+	SV_FullClientUpdate(client, &msg);
 
-	ClientReliableCheckBlock(cl, 24 + strlen(info));
-	if (cl->num_backbuf)
-	{
-		SV_FullClientUpdate (client, &cl->backbuf);
-		ClientReliable_FinishWrite(cl);
-	}
-	else
-		SV_FullClientUpdate (client, &cl->netchan.message);
+	ClientReliableCheckBlock(cl, msg.cursize);
+	ClientReliableWrite_SZ(cl, msg.data, msg.cursize);
 }
 
 //Returns a unique userid in [1..MAXUSERID] range
@@ -639,75 +705,325 @@ This message can be up to around 5k with worst case string lengths.
 #define STATUS_SHOWTEAMS                16
 #define STATUS_SHOWQTV                  32
 #define STATUS_SHOWFLAGS                64
+#define STATUS_SHOWCLIENTTYPE		128
+
+// The serverinfo line of a status reply gets what the player and qtv lines leave of the first
+// packet, the only one server browsers read, within these bounds.
+#define STATUS_INFO_MINSIZE 512
+#define STATUS_INFO_MAXSIZE 1024
+
+// A network client is a bot when it says so in its connect userinfo.
+static qbool SV_ClientIsBot(client_t *cl)
+{
+	return cl->isBot || *Info_Get(&cl->_userinfo_ctx_, "*bot");
+}
+
+// Formats the status reply line of a client into line, size bytes; 1024 hold the longest.
+// Returns false for a client the options leave out.
+static qbool SVC_StatusLine(client_t *cl, int opt, char *line, int size)
+{
+	int top, bottom, ping;
+	char *name, *frags;
+
+	if (cl->state < cs_preconnected) {
+		return false;
+	}
+	if (cl->spectator && !(opt & STATUS_SPECTATORS)) {
+		return false;
+	}
+	if (!cl->spectator && !(opt & STATUS_PLAYERS) && opt != STATUS_OLDSTYLE) {
+		return false;
+	}
+
+	top = Q_atoi(Info_Get(&cl->_userinfo_ctx_, "topcolor"));
+	bottom = Q_atoi(Info_Get(&cl->_userinfo_ctx_, "bottomcolor"));
+	top = (top < 0) ? 0 : ((top > 16) ? 16 : top);
+	bottom = (bottom < 0) ? 0 : ((bottom > 16) ? 16 : bottom);
+	ping = SV_CalcPing(cl);
+	name = cl->name;
+	if (cl->spectator) {
+		if (opt & STATUS_SPECTATORS_AS_PLAYERS) {
+			frags = "S";
+		}
+		else {
+			ping = -ping;
+			frags = "-9999";
+			name = va("\\s\\%s", name);
+		}
+	}
+	else {
+		frags = va("%i", cl->old_frags);
+	}
+
+	snprintf(line, size, "%i %s %i %i \"%s\" \"%s\" %i %i", cl->userid, frags,
+		(int)(SV_ClientConnectedTime(cl) / 60.0f), ping, name,
+		Info_Get(&cl->_userinfo_ctx_, "skin"), top, bottom);
+
+	if (opt & STATUS_SHOWTEAMS) {
+		strlcat(line, va(" \"%s\"", cl->team), size);
+	}
+
+	if (opt & STATUS_SHOWFLAGS) {
+		if (cl->login_flag[0]) {
+			strlcat(line, va(" \"%s\"", cl->login_flag), size);
+		}
+		else if (cl->logged_in_via_web || cl->logged > 0) {
+			strlcat(line, " \"none\"", size);
+		}
+		else {
+			strlcat(line, " \"\"", size);
+		}
+	}
+
+	if (opt & STATUS_SHOWCLIENTTYPE) {
+		strlcat(line, SV_ClientIsBot(cl) ? " \"b\"" : " \"h\"", size);
+	}
+
+	strlcat(line, "\n", size);
+	return true;
+}
 
 static void SVC_Status (void)
 {
-	int top, bottom, ping, i, opt = 0;
-	char *name, *frags;
-	client_t *cl;
+	int i, size, rest = 0, opt = 0;
+	char line[1024], info[STATUS_INFO_MAXSIZE];
+	qbool show_players;
 
 
 	if (Cmd_Argc() > 1)
 		opt = Q_atoi(Cmd_Argv(1));
 
+	show_players = (opt == STATUS_OLDSTYLE || (opt & (STATUS_PLAYERS | STATUS_SPECTATORS)));
+
 	SV_BeginRedirect (RD_PACKET);
 	if (opt == STATUS_OLDSTYLE || (opt & STATUS_SERVERINFO))
-		Con_Printf ("%s\n", svs.info);
-	if (opt == STATUS_OLDSTYLE || (opt & (STATUS_PLAYERS | STATUS_SPECTATORS)))
+	{
+		// the redirect starts a new packet at MIN_MTU - 10 bytes
+		for (i = 0; show_players && i < MAX_CLIENTS; i++)
+			if (SVC_StatusLine (&svs.clients[i], opt, line, sizeof(line)))
+				rest += (int)strlen(line);
+		if (opt & STATUS_SHOWQTV)
+			rest += QTV_Streams_List (false);
+		size = bound(STATUS_INFO_MINSIZE, MIN_MTU - 10 - rest, STATUS_INFO_MAXSIZE);
+		Info_PackString (svs.info, info, size, sv_serverinfo_priority.string);
+		Con_Printf ("%s\n", info);
+	}
+	if (show_players)
 		for (i = 0; i < MAX_CLIENTS; i++)
-		{
-			cl = &svs.clients[i];
-			if ( (cl->state >= cs_preconnected/* || cl->state == cs_spawned */) &&
-			        ( (!cl->spectator && ((opt & STATUS_PLAYERS) || opt == STATUS_OLDSTYLE)) ||
-			          ( cl->spectator && ( opt & STATUS_SPECTATORS)) ) )
-			{
-				top    = Q_atoi(Info_Get (&cl->_userinfo_ctx_, "topcolor"));
-				bottom = Q_atoi(Info_Get (&cl->_userinfo_ctx_, "bottomcolor"));
-				top    = (top    < 0) ? 0 : ((top    > 13) ? 13 : top);
-				bottom = (bottom < 0) ? 0 : ((bottom > 13) ? 13 : bottom);
-				ping   = SV_CalcPing (cl);
-				name   = cl->name;
-				if (cl->spectator)
-				{
-					if (opt & STATUS_SPECTATORS_AS_PLAYERS)
-						frags = "S";
-					else
-					{
-						ping  = -ping;
-						frags = "-9999";
-						name  = va("\\s\\%s", name);
-					}
-				}
-				else
-					frags = va("%i", cl->old_frags);
-
-				Con_Printf ("%i %s %i %i \"%s\" \"%s\" %i %i", cl->userid, frags,
-				            (int)(SV_ClientConnectedTime(cl) / 60.0f), ping, name,
-				            Info_Get (&cl->_userinfo_ctx_, "skin"), top, bottom);
-
-				if (opt & STATUS_SHOWTEAMS) {
-					Con_Printf(" \"%s\"", cl->team);
-				}
-
-				if (opt & STATUS_SHOWFLAGS) {
-					if (cl->login_flag[0]) {
-						Con_Printf(" \"%s\"", cl->login_flag);
-					}
-					else if (cl->logged_in_via_web || cl->logged > 0) {
-						Con_Printf(" \"none\"");
-					}
-					else {
-						Con_Printf(" \"\"");
-					}
-				}
-
-				Con_Printf("\n");
-			}
-		}
+			if (SVC_StatusLine (&svs.clients[i], opt, line, sizeof(line)))
+				Con_Printf ("%s", line);
 
 	if (opt & STATUS_SHOWQTV)
-		QTV_Streams_List ();
+		QTV_Streams_List (true);
 	SV_EndRedirect ();
+}
+
+// copy s to out (when not NULL) without characters that would break a dpmaster reply,
+// returns the number of characters kept.
+static size_t SV_InfoResponseClean(char *out, const char *s)
+{
+	size_t n = 0;
+
+	for (; *s; s++) {
+		if (*s == '\\' || *s == '\n' || *s == '\r' || *s == '"') {
+			continue;
+		}
+		if (out) {
+			out[n] = *s;
+		}
+		n++;
+	}
+
+	return n;
+}
+
+// append \key\value to a dpmaster reply of length *len, without characters that would break it.
+// A pair that does not fit in size bytes with the terminating NUL is left out whole.
+static void SV_InfoResponseAdd(char *buf, size_t size, size_t *len, const char *key, const char *value)
+{
+	if (*len + 2 + SV_InfoResponseClean(NULL, key) + SV_InfoResponseClean(NULL, value) >= size) {
+		return;
+	}
+
+	buf[(*len)++] = '\\';
+	*len += SV_InfoResponseClean(buf + *len, key);
+	buf[(*len)++] = '\\';
+	*len += SV_InfoResponseClean(buf + *len, value);
+	buf[*len] = 0;
+}
+
+// Leaky buckets, after ioquake3, that limit getinfo/getstatus replies, as a short request
+// gets a long one. Addresses with the same hash share a bucket.
+typedef struct {
+	double last;
+	int burst;
+} sv_ratelimit_t;
+
+#define GETINFO_RATELIMIT_BUCKETS 256
+
+static sv_ratelimit_t getinfo_address_buckets[GETINFO_RATELIMIT_BUCKETS];
+static sv_ratelimit_t getinfo_global_bucket;
+
+// allow burst requests, then one per period seconds
+static qbool SV_RateLimited(sv_ratelimit_t *bucket, int burst, double period)
+{
+	double now = Sys_DoubleTime();
+	double interval = now - bucket->last;
+	int expired = (int)(interval / period);
+
+	if (interval < 0 || expired > bucket->burst) {
+		bucket->burst = 0;
+		bucket->last = now;
+	}
+	else if (expired > 0) {
+		bucket->burst -= expired;
+		bucket->last += expired * period;
+	}
+
+	if (bucket->burst < burst) {
+		bucket->burst++;
+		return false;
+	}
+
+	return true;
+}
+
+static qbool SV_GetInfoRateLimited(const netadr_t *from)
+{
+	const byte *ip = (from->type == NA_IPV6) ? from->ip6 : from->ip;
+	int i, n = (from->type == NA_IPV6) ? 16 : 4;
+	unsigned int hash = 0;
+
+	for (i = 0; i < n; i++) {
+		hash = hash * 31 + ip[i];
+	}
+
+	return SV_RateLimited(&getinfo_address_buckets[hash % GETINFO_RATELIMIT_BUCKETS], 10, 1.0) ||
+		SV_RateLimited(&getinfo_global_bucket, 10, 0.1);
+}
+
+// getinfo/getstatus reply buffer: a reply may be larger than a netchan packet
+#define GETINFO_RESPONSE_SIZE 8192
+
+// dpmaster game name and protocol; the w after the number marks a QuakeWorld server
+#define GETINFO_GAMENAME "FTE-Quake"
+#define GETINFO_PROTOCOL "3w"
+
+/*
+===================
+SV_GetInfoResponse
+
+Writes the reply to getinfo, or to getstatus with a line per player, to buf and returns
+its length. getstatus is answered like getinfo when the player lines do not all fit.
+===================
+*/
+static size_t SV_GetInfoResponse(char *buf, size_t size, qbool fullstatus, const char *challenge)
+{
+	// keys that are sent with their dpmaster names or would mislead
+	static const char *skip[] = { "hostname", "maxclients", "map", "*gamedir", "challenge", "gamename",
+		"protocol", "clients", "bots", "sv_maxclients", "mapname", "modname", NULL };
+	char key[MAX_INFO_VALUE], value[MAX_INFO_VALUE];
+	const char *s, *gamedir;
+	client_t *cl;
+	size_t len;
+	int i, clients = 0, bots = 0;
+
+	// clients counts the bots too
+	for (i = 0, cl = svs.clients; i < MAX_CLIENTS; i++, cl++) {
+		if ((cl->state != cs_connected && cl->state != cs_spawned) || cl->spectator) {
+			continue;
+		}
+		clients++;
+		if (SV_ClientIsBot(cl)) {
+			bots++;
+		}
+	}
+
+	gamedir = Info_ValueForKey(svs.info, "*gamedir");
+	if (!gamedir[0]) {
+		gamedir = "qw";
+	}
+
+	strlcpy(buf, "\xff\xff\xff\xff", size);
+	len = strlcat(buf, fullstatus ? "statusResponse\n" : "infoResponse\n", size);
+	if (challenge[0]) {
+		SV_InfoResponseAdd(buf, size, &len, "challenge", challenge);
+	}
+	SV_InfoResponseAdd(buf, size, &len, "gamename", GETINFO_GAMENAME);
+	SV_InfoResponseAdd(buf, size, &len, "protocol", GETINFO_PROTOCOL);
+	SV_InfoResponseAdd(buf, size, &len, "clients", va("%d", clients));
+	SV_InfoResponseAdd(buf, size, &len, "bots", va("%d", bots));
+	SV_InfoResponseAdd(buf, size, &len, "sv_maxclients", va("%d", (int)maxclients.value));
+	SV_InfoResponseAdd(buf, size, &len, "mapname", sv.mapname);
+	SV_InfoResponseAdd(buf, size, &len, "hostname", Info_ValueForKey(svs.info, "hostname"));
+	SV_InfoResponseAdd(buf, size, &len, "modname", gamedir);
+
+	// and the rest of the serverinfo, smaller pairs may still fit after one that does not
+	for (s = svs.info; (s = Info_NextPair(s, key, value));) {
+		// compare the key as it is sent
+		key[SV_InfoResponseClean(key, key)] = 0;
+		for (i = 0; skip[i] && strcmp(skip[i], key); i++)
+			;
+		if (!skip[i] && key[0]) {
+			SV_InfoResponseAdd(buf, size, &len, key, value);
+		}
+	}
+
+	if (fullstatus) {
+		// every player line or none, a cut list would pass for the whole one
+		if (len + 1 >= size) {
+			return SV_GetInfoResponse(buf, size, false, challenge);
+		}
+		buf[len++] = '\n';
+		buf[len] = 0;
+		for (i = 0, cl = svs.clients; i < MAX_CLIENTS; i++, cl++) {
+			char name[CLIENT_NAME_LEN];
+			const char *line;
+			size_t linelen;
+
+			if ((cl->state != cs_connected && cl->state != cs_spawned) || cl->spectator) {
+				continue;
+			}
+
+			// a name from userinfo cannot have these, a login name set by sv_forcenick can
+			name[SV_InfoResponseClean(name, cl->name)] = 0;
+			line = va("%d %d \"%s\"\n", cl->old_frags, SV_CalcPing(cl), name);
+			linelen = strlen(line);
+			if (len + linelen >= size) {
+				return SV_GetInfoResponse(buf, size, false, challenge);
+			}
+			memcpy(buf + len, line, linelen + 1);
+			len += linelen;
+		}
+	}
+
+	return len;
+}
+
+/*
+===================
+SVC_GetInfo
+
+dpmaster protocol: "getinfo <challenge>" from a server browser or query tool.
+getstatus also lists the players.
+===================
+*/
+static void SVC_GetInfo(qbool fullstatus)
+{
+	char response[GETINFO_RESPONSE_SIZE];
+	const char *challenge = (Cmd_Argc() > 1) ? Cmd_Argv(1) : "";
+	size_t size = sizeof(response);
+
+	if (SV_GetInfoRateLimited(&net_from)) {
+		return;
+	}
+
+	// the loopback queue of a listen server holds MAX_UDP_PACKET bytes
+	if (net_from.type == NA_LOOPBACK) {
+		size = MAX_UDP_PACKET;
+	}
+
+	NET_SendPacket(NS_SERVER, (int)SV_GetInfoResponse(response, size, fullstatus, challenge), response, net_from);
 }
 
 /*
@@ -859,21 +1175,16 @@ challenge, they must give a valid IP address.
 */
 static void SVC_GetChallenge (void)
 {
-	int oldestTime, oldest, i;
+	int oldest = 0, i;
 	char buf[256], *over;
-
-
-	oldest = 0;
-	oldestTime = 0x7fffffff;
 
 	// see if we already have a challenge for this ip
 	for (i = 0 ; i < MAX_CHALLENGES ; i++)
 	{
 		if (NET_CompareBaseAdr (net_from, svs.challenges[i].adr))
 			break;
-		if (svs.challenges[i].time < oldestTime)
-		{
-			oldestTime = svs.challenges[i].time;
+		if (svs.challenges[oldest].adr.type != NA_INVALID &&
+		    (svs.challenges[i].adr.type == NA_INVALID || svs.challenges[i].time < svs.challenges[oldest].time)) {
 			oldest = i;
 		}
 	}
@@ -881,7 +1192,7 @@ static void SVC_GetChallenge (void)
 	if (i == MAX_CHALLENGES)
 	{
 		// overwrite the oldest
-		svs.challenges[oldest].challenge = (rand() << 16) ^ rand();
+		svs.challenges[oldest].challenge = (int32_t)(((uint32_t)rand() << 16) ^ (uint32_t)rand());
 		svs.challenges[oldest].adr = net_from;
 		svs.challenges[oldest].time = realtime;
 		i = oldest;
@@ -1370,6 +1681,9 @@ static void SVC_DirectConnect (void)
 			vip = rip_vip = 1; // yet can be connected if realip is on vip list
 		}
 		else if (    !spectator && spectators < (int)maxspectators.value
+				  // a forced spectator is still a spectator: it must pass spectator_password,
+				  // which CheckPasswords() only checks when the client asks to be one
+				  && (vip || !spectator_password.string[0] || !strcasecmp(spectator_password.string, "none"))
 				  && (
 				  	      ( (int)sv_forcespec_onfull.value == 2
 							&&   (Q_atoi(Info_ValueForKey(userinfo, "svf")) & SVF_SPEC_ONFULL)
@@ -1397,6 +1711,7 @@ static void SVC_DirectConnect (void)
 	// this is the only place a client_t is ever initialized
 	SV_RD_ClearClient(newcl);
 	SV_ClearEntityHistory(newcl);
+	SV_ClearServerinfoQueue(&newcl->serverinfo_queue);
 	memset (newcl, 0, sizeof(*newcl));
 
 	newcl->userid = SV_GenerateUserID();
@@ -1487,6 +1802,9 @@ static void SVC_DirectConnect (void)
 
 	newcl->realip_num = rand();
 
+	// Reset safestrafe state
+	memset(&newcl->safestrafe, 0, sizeof(newcl->safestrafe));
+
 	//bliP: init
 	newcl->spec_print = (int)sv_specprint.value;
 	newcl->logincount = 0;
@@ -1505,6 +1823,11 @@ static void SVC_DirectConnect (void)
 	MVD_PlayerReset(NUM_FOR_EDICT(newcl->edict) - 1);
 
 	newcl->sendinfo = true;
+
+	if ((s = Info_Get(&newcl->_userinfo_ctx_, "qul")) && *s == '1')
+	{
+		QTV_Client_UserList(newcl);
+	}
 }
 
 static int char2int (int c)
@@ -1607,14 +1930,14 @@ int Rcon_Validate (char *client_string, char *password1)
 			}
 		}
 		SHA1_Init();
-		SHA1_Update((unsigned char*)Cmd_Argv(0));
-		SHA1_Update((unsigned char*)" ");
-		SHA1_Update((unsigned char*)password1);
-		SHA1_Update((unsigned char*)time_start);
-		SHA1_Update((unsigned char*)" ");
+		SHA1_Update(Cmd_Argv(0));
+		SHA1_Update(" ");
+		SHA1_Update(password1);
+		SHA1_Update(time_start);
+		SHA1_Update(" ");
 		for (i = 2; (int) i < Cmd_Argc(); i++) {
-			SHA1_Update((unsigned char*)Cmd_Argv(i));
-			SHA1_Update((unsigned char*)" ");
+			SHA1_Update(Cmd_Argv(i));
+			SHA1_Update(" ");
 		}
 		if (strncmp(digest, SHA1_Final(), DIGEST_SIZE * 2)) {
 			return 0;
@@ -1876,6 +2199,12 @@ static void SVC_RemoteCommand (char *remote_command)
 }
 //<-
 
+qbool SV_HasIPv4RealIP(const client_t *cl)
+{
+	// Signon can set the IPv4 type even when the realip probe was skipped.
+	return cl->realip.type == NA_IP && cl->realip.ip[0] != 0;
+}
+
 static void SVC_IP(void)
 {
 	int num;
@@ -1898,7 +2227,7 @@ static void SVC_IP(void)
 		return;
 
 	// don't override previously set ip
-	if (client->realip.ip[0])
+	if (client->realip.type == NA_IPV6 || client->realip.ip[0])
 		return;
 
 	client->realip = net_from;
@@ -1969,6 +2298,14 @@ static void SV_ConnectionlessPacket (void)
 		SVC_DemoListRegex ();
 	else if (!strcmp(c,"qtvusers"))
 		SVC_QTVUsers ();
+	else if (!strcmp(c, "getinfo"))
+		SVC_GetInfo (false);
+	else if (!strcmp(c, "getstatus"))
+		SVC_GetInfo (true);
+#ifdef SV_HAS_BROADCAST
+	else if (!strcmp(c,"broadcast"))
+		SVC_Broadcast ();
+#endif
 	else
 		Con_Printf ("bad connectionless packet from %s:\n%s\n"
 		            , NET_AdrToString (net_from), s);
@@ -2006,14 +2343,6 @@ If 0, then only addresses matching the list will be allowed.  This lets you easi
 */
 
 
-/*typedef struct
-{
-	unsigned	mask;
-	unsigned	compare;
-	int			level;
-} ipfilter_t;
-*/
-
 #define	MAX_IPFILTERS	1024
 
 ipfilter_t	ipfilters[MAX_IPFILTERS];
@@ -2034,46 +2363,129 @@ cvar_t	filterban = {"filterban", "1"};
 StringToFilter
 =================
 */
-qbool StringToFilter (char *s, ipfilter_t *f)
+qbool StringToFilter (const char *s, ipfilter_t *f)
 {
-	char	num[128];
-	int		i, j;
-	byte	b[4];
-	byte	m[4];
+	size_t i;
 
-	for (i=0 ; i<4 ; i++)
-	{
-		b[i] = 0;
-		m[i] = 0;
-	}
+	memset(f, 0, sizeof(*f));
+	if (strchr(s, ':')) {
+		char address[INET6_ADDRSTRLEN];
+		const char *slash = strchr(s, '/');
+		const char *end = slash ? slash : s + strlen(s);
+		const char *zone = strchr(s, '%');
+		size_t length;
+		struct in6_addr ip;
+		unsigned long prefix = 128;
 
-	for (i=0 ; i<4 ; i++)
-	{
-		if (*s < '0' || *s > '9')
-		{
-			//Con_Printf ("Bad filter address: %s\n", s);
+		if (slash) {
+			const char *bits = slash + 1;
+
+			if (!*bits || strspn(bits, "0123456789") != strlen(bits)) {
+				return false;
+			}
+			prefix = strtoul(bits, NULL, 10);
+		}
+		// A copied link-local host address may carry a zone. Filters match on every link.
+		if (zone) {
+			const char *zone_id = zone + 1;
+
+			if (prefix != 128 || zone_id >= end ||
+			    zone_id + strcspn(zone_id, "%:/[] \t\r\n") != end) {
+				return false;
+			}
+			end = zone;
+		}
+		length = (size_t)(end - s);
+		if (length >= sizeof(address) || prefix > 128) {
 			return false;
 		}
-
-		j = 0;
-		while (*s >= '0' && *s <= '9')
-		{
-			num[j++] = *s++;
+		memcpy(address, s, length);
+		address[length] = 0;
+		if (inet_pton(AF_INET6, address, &ip) != 1 || IN6_IS_ADDR_V4MAPPED(&ip) ||
+		    (zone && !IN6_IS_ADDR_LINKLOCAL(&ip))) {
+			return false;
 		}
-		num[j] = 0;
-		b[i] = Q_atoi(num);
-		if (b[i] != 0)
-			m[i] = 255;
+		f->address.type = NA_IPV6;
+		f->prefix = (unsigned int)prefix;
+		for (i = 0; i < sizeof(f->mask); i++) {
+			int bits = bound(0, (int)prefix - (int)i * 8, 8);
 
-		if (!*s)
-			break;
-		s++;
+			f->mask[i] = (byte)(0xffu << (8 - bits));
+			f->address.ip6[i] = ip.s6_addr[i] & f->mask[i];
+		}
+		return true;
 	}
 
-	f->mask = *(unsigned *)m;
-	f->compare = *(unsigned *)b;
+	f->address.type = NA_IP;
+	for (i = 0; i < sizeof(f->address.ip); i++) {
+		char *end;
+		unsigned long octet;
 
+		if (*s < '0' || *s > '9') {
+			return false;
+		}
+		octet = strtoul(s, &end, 10);
+		if (octet > 255) {
+			return false;
+		}
+		f->address.ip[i] = (byte)octet;
+		f->mask[i] = octet ? 0xff : 0; // Preserve legacy IPv4 wildcards.
+		if (!*end) {
+			return true;
+		}
+		if (*end != '.') {
+			return false;
+		}
+		s = end + 1;
+	}
+	return false;
+}
+
+static qbool SV_SameIPFilter(const ipfilter_t *a, const ipfilter_t *b)
+{
+	return NET_CompareBaseAdr(a->address, b->address) && !memcmp(a->mask, b->mask, sizeof(a->mask));
+}
+
+qbool SV_FilterMatches(const ipfilter_t *filter, const netadr_t *address)
+{
+	const qbool ipv6 = address->type == NA_IPV6;
+	const byte *ip = ipv6 ? address->ip6 : address->ip;
+	const byte *network = ipv6 ? filter->address.ip6 : filter->address.ip;
+	size_t length = ipv6 ? sizeof(address->ip6) : sizeof(address->ip);
+	size_t i;
+
+	if (filter->address.type != address->type) {
+		return false;
+	}
+	for (i = 0; i < length; i++) {
+		if ((ip[i] & filter->mask[i]) != network[i]) {
+			return false;
+		}
+	}
 	return true;
+}
+
+const char *SV_FilterString(const ipfilter_t *filter)
+{
+	const char *ip = NET_BaseAdrToString(filter->address);
+
+	if (filter->address.type == NA_IPV6 && filter->prefix != 128) {
+		static char network[INET6_ADDRSTRLEN + sizeof("/128")];
+
+		snprintf(network, sizeof(network), "%s/%u", ip, filter->prefix);
+		return network;
+	}
+	return ip;
+}
+
+static qbool SV_FilterMatchesAll(const ipfilter_t *filter)
+{
+	const byte any[4] = {0};
+
+	if (filter->address.type == NA_IPV6) {
+		return filter->prefix == 0;
+	}
+	return filter->address.type == NA_IP && !memcmp(filter->address.ip, any, sizeof(any));
 }
 
 /*
@@ -2086,7 +2498,8 @@ static void SV_AddIPVIP_f (void)
 	int		i, l;
 	ipfilter_t f;
 
-	if (!StringToFilter (Cmd_Argv(1), &f))
+	// Preserve legacy IPv4 VIP wildcards.
+	if (!StringToFilter (Cmd_Argv(1), &f) || (f.address.type == NA_IPV6 && SV_FilterMatchesAll(&f)))
 	{
 		Con_Printf ("Bad filter address: %s\n", Cmd_Argv(1));
 		return;
@@ -2097,8 +2510,7 @@ static void SV_AddIPVIP_f (void)
 	if (l < 1) l = 1;
 
 	for (i=0 ; i<numipvips ; i++)
-		if (ipvip[i].compare == 0xffffffff || (ipvip[i].mask == f.mask
-		                                       && ipvip[i].compare == f.compare))
+		if (SV_SameIPFilter(&ipvip[i], &f))
 			break;		// free spot
 	if (i == numipvips)
 	{
@@ -2130,8 +2542,7 @@ static void SV_RemoveIPVIP_f (void)
 		return;
 	}
 	for (i=0 ; i<numipvips ; i++)
-		if (ipvip[i].mask == f.mask
-		        && ipvip[i].compare == f.compare)
+		if (SV_SameIPFilter(&ipvip[i], &f))
 		{
 			for (j=i+1 ; j<numipvips ; j++)
 				ipvip[j-1] = ipvip[j];
@@ -2150,13 +2561,11 @@ SV_ListIP_f
 static void SV_ListIPVIP_f (void)
 {
 	int		i;
-	byte	b[4];
 
 	Con_Printf ("VIP list:\n");
 	for (i=0 ; i<numipvips ; i++)
 	{
-		*(unsigned *)b = ipvip[i].compare;
-		Con_Printf ("%3i.%3i.%3i.%3i   level %d\n", b[0], b[1], b[2], b[3], ipvip[i].level);
+		Con_Printf("%s   level %d\n", SV_FilterString(&ipvip[i]), ipvip[i].level);
 	}
 }
 
@@ -2169,7 +2578,6 @@ static void SV_WriteIPVIP_f (void)
 {
 	FILE	*f;
 	char	name[MAX_OSPATH];
-	byte	b[4];
 	int		i;
 
 	snprintf (name, MAX_OSPATH, "%s/vip_ip.cfg", fs_gamedir);
@@ -2185,8 +2593,7 @@ static void SV_WriteIPVIP_f (void)
 
 	for (i=0 ; i<numipvips ; i++)
 	{
-		*(unsigned *)b = ipvip[i].compare;
-		fprintf (f, "vip_addip %i.%i.%i.%i %d\n", b[0], b[1], b[2], b[3], ipvip[i].level);
+		fprintf(f, "vip_addip %s %d\n", SV_FilterString(&ipvip[i]), ipvip[i].level);
 	}
 
 	fclose (f);
@@ -2210,7 +2617,7 @@ static void SV_AddIP_f (void)
 	ipfilter_t f;
 	ipfiltertype_t ipft = ipft_ban; // default is ban
 
-	if (!StringToFilter (Cmd_Argv(1), &f) || f.compare == 0)
+	if (!StringToFilter (Cmd_Argv(1), &f) || SV_FilterMatchesAll(&f))
 	{
 		Con_Printf ("Bad filter address: %s\n", Cmd_Argv(1));
 		return;
@@ -2240,8 +2647,7 @@ static void SV_AddIP_f (void)
 	f.type = ipft;
 
 	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].compare == 0xffffffff || (ipfilters[i].mask == f.mask
-		        && ipfilters[i].compare == f.compare))
+		if (SV_SameIPFilter(&ipfilters[i], &f))
 			break;		// free spot
 	if (i == numipfilters)
 	{
@@ -2273,8 +2679,7 @@ static void SV_RemoveIP_f (void)
 	}
 
 	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].mask == f.mask
-		        && ipfilters[i].compare == f.compare)
+		if (SV_SameIPFilter(&ipfilters[i], &f))
 		{
 			for (j=i+1 ; j<numipfilters ; j++)
 				ipfilters[j-1] = ipfilters[j];
@@ -2294,13 +2699,11 @@ static void SV_ListIP_f (void)
 {
 	time_t	long_time = time(NULL);
 	int		i;
-	byte	b[4];
 
 	Con_Printf ("Filter list:\n");
 	for (i=0 ; i<numipfilters ; i++)
 	{
-		*(unsigned *)b = ipfilters[i].compare;
-		Con_Printf ("%3i.%3i.%3i.%3i | ", b[0], b[1], b[2], b[3]);
+		Con_Printf("%s | ", SV_FilterString(&ipfilters[i]));
 		switch((int)ipfilters[i].type){
 			case ipft_ban:  Con_Printf (" ban"); break;
 			case ipft_safe: Con_Printf ("safe"); break;
@@ -2321,7 +2724,6 @@ static void SV_WriteIP_f (void)
 {
 	FILE	*f;
 	char	name[MAX_OSPATH], *s;
-	byte	b[4];
 	int		i;
 
 	snprintf (name, MAX_OSPATH, "%s/listip.cfg", fs_gamedir);
@@ -2341,8 +2743,7 @@ static void SV_WriteIP_f (void)
 		if(ipfilters[i].type != ipft_safe)
 			continue;
 
-		*(unsigned *)b = ipfilters[i].compare;
-		fprintf (f, "addip %i.%i.%i.%i safe %.0f\n", b[0], b[1], b[2], b[3], ipfilters[i].time);
+		fprintf(f, "addip %s safe %.0f\n", SV_FilterString(&ipfilters[i]), ipfilters[i].time);
 	}
 
 	for (i=0 ; i<numipfilters ; i++)
@@ -2351,12 +2752,11 @@ static void SV_WriteIP_f (void)
 			continue; // ignore safe, we already save it
 
 		switch((int)ipfilters[i].type){
-			case ipft_ban:  s = " ban"; break;
+			case ipft_ban:  s = "ban"; break;
 			case ipft_safe: s = "safe"; break;
 			default: s = "unkn"; break;
 		}
-		*(unsigned *)b = ipfilters[i].compare;
-		fprintf (f, "addip %i.%i.%i.%i %s %.0f\n", b[0], b[1], b[2], b[3], s, ipfilters[i].time);
+		fprintf(f, "addip %s %s %.0f\n", SV_FilterString(&ipfilters[i]), s, ipfilters[i].time);
 	}
 
 	fclose (f);
@@ -2390,12 +2790,9 @@ SV_FilterPacket
 qbool SV_FilterPacket (void)
 {
 	int		i;
-	unsigned	in;
-
-	in = *(unsigned *)net_from.ip;
 
 	for (i=0 ; i<numipfilters ; i++)
-		if ( ipfilters[i].type == ipft_ban && (in & ipfilters[i].mask) == ipfilters[i].compare )
+		if ( ipfilters[i].type == ipft_ban && SV_FilterMatches(&ipfilters[i], &net_from) )
 			return (int)filterban.value;
 
 	return !(int)filterban.value;
@@ -2409,15 +2806,13 @@ void Do_BanList(ipfiltertype_t ipft)
 {
 	time_t	long_time = time(NULL);
 	int		i;
-	byte	b[4];
 
 	for (i=0 ; i<numipfilters ; i++)
 	{
 		if (ipfilters[i].type != ipft)
 			continue;
 
-		*(unsigned *)b = ipfilters[i].compare;
-		Con_Printf ("%3i|%3i.%3i.%3i.%3i", i, b[0], b[1], b[2], b[3]);
+		Con_Printf("%3i|%s", i, SV_FilterString(&ipfilters[i]));
 		switch((int)ipfilters[i].type){
 			case ipft_ban:  Con_Printf ("| ban"); break;
 			case ipft_safe: Con_Printf ("|safe"); break;
@@ -2471,11 +2866,11 @@ qbool SV_CanAddBan (ipfilter_t *f)
 {
 	int i;
 
-	if (f->compare == 0)
+	if (SV_FilterMatchesAll(f))
 		return false;
 
 	for (i=0 ; i<numipfilters ; i++)
-		if (ipfilters[i].mask == f->mask && ipfilters[i].compare == f->compare && ipfilters[i].type == ipft_safe)
+		if (ipfilters[i].type == ipft_safe && SV_SameIPFilter(&ipfilters[i], f))
 			return false; // can't add filter f because present "safe" filter
 
 	return true;
@@ -2597,7 +2992,7 @@ void SV_Cmd_Ban_f(void)
 
 			SV_BroadcastPrintf (PRINT_HIGH, "%s was banned for %d%s%s\n", cl->name, t, arg2c, reason);
 
-			Cbuf_AddText(va("addip %s ban %s%.0lf\n", s, d ? "+" : "", d));
+			Cbuf_AddText(va("addip %s ban %s%.0lf\n", SV_FilterString(&f), d ? "+" : "", d));
 			Cbuf_AddText("writeip\n");
 			return;
 		}
@@ -2610,7 +3005,6 @@ void SV_Cmd_Banip_f(void)
 {
 	edict_t	*ent;
 	eval_t *val;
-	byte	b[4];
 	double		d;
 	int			c, t;
 	ipfilter_t  f;
@@ -2667,10 +3061,9 @@ void SV_Cmd_Banip_f(void)
 		return;
 	}
 
-	*(unsigned *)b = f.compare;
-	SV_BroadcastPrintf (PRINT_HIGH, "%3i.%3i.%3i.%3i was banned for %d%s\n", b[0], b[1], b[2], b[3], t, arg2c);
+	SV_BroadcastPrintf(PRINT_HIGH, "%s was banned for %d%s\n", SV_FilterString(&f), t, arg2c);
 
-	Cbuf_AddText(va("addip %i.%i.%i.%i ban %s%.0lf\n", b[0], b[1], b[2], b[3], d ? "+" : "", d));
+	Cbuf_AddText(va("addip %s ban %s%.0lf\n", SV_FilterString(&f), d ? "+" : "", d));
 	Cbuf_AddText("writeip\n");
 }
 
@@ -2678,7 +3071,6 @@ void SV_Cmd_Banremove_f(void)
 {
 	edict_t	*ent;
 	eval_t *val;
-	byte	b[4];
 	int		id;
 
 	// set up the edict
@@ -2713,8 +3105,7 @@ void SV_Cmd_Banremove_f(void)
 		return;
 	}
 
-	*(unsigned *)b = ipfilters[id].compare;
-	SV_BroadcastPrintf (PRINT_HIGH, "%3i.%3i.%3i.%3i was unbanned\n", b[0], b[1], b[2], b[3]);
+	SV_BroadcastPrintf(PRINT_HIGH, "%s was unbanned\n", SV_FilterString(&ipfilters[id]));
 
 	SV_RemoveBansIPFilter (id);
 	Cbuf_AddText("writeip\n");
@@ -2730,12 +3121,9 @@ SV_VIPbyIP
 int SV_VIPbyIP (netadr_t adr)
 {
 	int		i;
-	unsigned	in;
-
-	in = *(unsigned *)adr.ip;
 
 	for (i=0 ; i<numipvips ; i++)
-		if ( (in & ipvip[i].mask) == ipvip[i].compare)
+		if ( SV_FilterMatches(&ipvip[i], &adr))
 			return ipvip[i].level;
 
 	return 0;
@@ -2834,9 +3222,9 @@ static char *DecodeArgs(char *args)
 	return string;
 }
 
-void SV_Script_f (void)
+void SV_RunScript(const char *arg_prefix)
 {
-	char *path, *p;
+	char *path, *p, *args;
 	extern redirect_t sv_redirected;
 
 	if (Cmd_Argc() < 2)
@@ -2871,8 +3259,14 @@ void SV_Script_f (void)
 	if (sv_redirected != RD_MOD)
 		Sys_Printf("Running %s.qws\n", path);
 
-	Sys_Script(path, va("%d %s", sv_redirected, p));
+	args = Q_strdup_printf("%d %s%s", sv_redirected, arg_prefix, p);
+	Sys_Script(path, args);
+	Q_free(args);
+}
 
+void SV_Script_f (void)
+{
+	SV_RunScript("");
 }
 
 //============================================================================
@@ -2904,44 +3298,34 @@ static void SV_CleanIPList (void)
 	}
 }
 
-static qbool SV_IPCompare (byte *a, byte *b)
+static netadr_t SV_PenaltyAddress(const client_t *cl)
 {
-	int i;
-
-	for (i = 0; i < 1; i++)
-		if (((unsigned int *)a)[i] != ((unsigned int *)b)[i])
-			return false;
-
-	return true;
-}
-
-static void SV_IPCopy (byte *dest, byte *src)
-{
-	int i;
-
-	for (i = 0; i < 1; i++)
-		((unsigned int *)dest)[i] = ((unsigned int *)src)[i];
+	if (cl->realip.type == NA_IPV6 || SV_HasIPv4RealIP(cl)) {
+		return cl->realip;
+	}
+	return cl->netchan.remote_address;
 }
 
 void SV_SavePenaltyFilter (client_t *cl, filtertype_t type, double pentime)
 {
 	int i;
+	netadr_t address = SV_PenaltyAddress(cl);
 
 	if (pentime < curtime)   // no point
 		return;
 
 	for (i = 0; i < numpenfilters; i++)
-		if (SV_IPCompare (penfilters[i].ip, cl->realip.ip)	&& penfilters[i].type == type)
+		if (NET_CompareBaseAdr(penfilters[i].address, address) && penfilters[i].type == type)
 		{
 			return;
 		}
 
-	if (numpenfilters == MAX_IPFILTERS)
+	if (numpenfilters == MAX_PENFILTERS)
 	{
 		return;
 	}
 
-	SV_IPCopy (penfilters[numpenfilters].ip, cl->realip.ip);
+	penfilters[numpenfilters].address = address;
 	penfilters[numpenfilters].time = pentime;
 	penfilters[numpenfilters].type = type;
 	numpenfilters++;
@@ -2951,11 +3335,12 @@ double SV_RestorePenaltyFilter (client_t *cl, filtertype_t type)
 {
 	int i;
 	double time1 = 0.0;
+	netadr_t address = SV_PenaltyAddress(cl);
 
 	// search for existing penalty filter of same type
 	for (i = 0; i < numpenfilters; i++)
 	{
-		if (type == penfilters[i].type && SV_IPCompare (cl->realip.ip, penfilters[i].ip))
+		if (type == penfilters[i].type && NET_CompareBaseAdr(address, penfilters[i].address))
 		{
 			time1 = penfilters[i].time;
 			SV_RemoveIPFilter (i);
@@ -2967,6 +3352,78 @@ double SV_RestorePenaltyFilter (client_t *cl, filtertype_t type)
 //<-
 
 //============================================================================
+
+#define STUN_HEADER_SIZE 20
+
+/*
+=================
+SV_StunBindingPacket
+
+Answers a STUN Binding request (RFC 8489) with the sender's address as seen by
+the server (XOR-MAPPED-ADDRESS). Browsers cannot send raw UDP, so this is the
+only way a web page can measure RTT to the server: list it as an ICE server
+(stun:<ip>:<port>) and time how long the server-reflexive candidate takes to
+arrive. No QW connection is made.
+Returns true if the packet was STUN and must not be parsed as game traffic.
+=================
+*/
+static qbool SV_StunBindingPacket(void)
+{
+	static const byte magic_cookie[4] = { 0x21, 0x12, 0xA4, 0x42 };
+	byte *data = net_message.data;
+	byte *port = (byte *) &net_from.port; // already network byte order
+	const qbool ipv6 = net_from.type == NA_IPV6;
+	const byte *address = ipv6 ? net_from.ip6 : net_from.ip;
+	const int address_size = ipv6 ? 16 : 4;
+	byte response[STUN_HEADER_SIZE + 8 + 16];
+	int len = net_message.cursize;
+	int pos, attr_len, i;
+
+	if (len < STUN_HEADER_SIZE || memcmp(data + 4, magic_cookie, 4)) {
+		return false;
+	}
+
+	// Only IP Binding requests whose length field matches the datagram.
+	if ((!ipv6 && net_from.type != NA_IP) || data[0] != 0x00 || data[1] != 0x01 ||
+	    ((data[2] << 8) | data[3]) != len - STUN_HEADER_SIZE) {
+		return true;
+	}
+
+	// attributes below 0x8000 are comprehension-required and we know none
+	pos = STUN_HEADER_SIZE;
+	while (pos + 4 <= len) {
+		if (data[pos] < 0x80) {
+			return true;
+		}
+		attr_len = (data[pos + 2] << 8) | data[pos + 3];
+		pos += 4 + ((attr_len + 3) & ~3); // values are padded to 4 bytes
+	}
+	if (pos != len) {
+		return true;
+	}
+
+	// cookie and transaction id echo back
+	memcpy(response, data, STUN_HEADER_SIZE);
+	response[0] = 0x01; // Binding success response
+	response[1] = 0x01;
+	response[2] = 0;
+	response[3] = (byte)(8 + address_size);
+	response[20] = 0x00; // XOR-MAPPED-ADDRESS
+	response[21] = 0x20;
+	response[22] = 0;
+	response[23] = (byte)(4 + address_size);
+	response[24] = 0;
+	response[25] = ipv6 ? 0x02 : 0x01;
+	response[26] = port[0] ^ magic_cookie[0];
+	response[27] = port[1] ^ magic_cookie[1];
+	// Use the header's cookie for IPv4 and the following transaction ID for the rest of IPv6.
+	for (i = 0; i < address_size; i++) {
+		response[28 + i] = address[i] ^ data[4 + i];
+	}
+
+	NET_SendPacket(NS_SERVER, STUN_HEADER_SIZE + 8 + address_size, response, net_from);
+	return true;
+}
 
 /*
 =================
@@ -3014,6 +3471,9 @@ static void SV_ReadPackets (void)
 			SV_ConnectionlessPacket ();
 			continue;
 		}
+
+		if (SV_StunBindingPacket())
+			continue;
 
 		// read the qport out of the message so we can fix up
 		// stupid address translating routers
@@ -3136,6 +3596,27 @@ static void SV_CheckTimeouts (void)
 	}
 }
 
+/*
+==================
+SV_IdleSleep
+
+// If the server is empty, avoid a busy loop by sleeping for the number of
+// milliseconds specified by sv_idlesleep per frame to reduce CPU usage.
+==================
+*/
+static void SV_IdleSleep(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_CLIENTS; i++)
+	{
+		if (svs.clients[i].state >= cs_preconnected)
+			return;
+	}
+
+	Sys_MSleep((int)sv_idlesleep.value);
+}
+
 #ifdef SERVERONLY
 /*
 ===================
@@ -3227,9 +3708,9 @@ static void SV_CheckVars (void)
 
 		Con_DPrintf ("Updated needpass.\n");
 		if (!v)
-			Info_SetValueForKey (svs.info, "needpass", "", MAX_SERVERINFO_STRING);
+			Info_SetValueForKey (svs.info, "needpass", "", svs.info_size);
 		else
-			Info_SetValueForKey (svs.info, "needpass", va("%i",v), MAX_SERVERINFO_STRING);
+			Info_SetValueForKey (svs.info, "needpass", va("%i",v), svs.info_size);
 	}
 
 	// check sv_maxrate
@@ -3278,6 +3759,21 @@ void SV_Frame (double time1)
 
 	// keep the random time dependent
 	rand ();
+
+#ifdef SV_HAS_CSQC
+	// A mod that wrote into sv.multicast but did not call multicast() before its
+	// call returned left the buffer unflushed. Left alone it would be merged into
+	// the next multicast() from any source, possibly delivering a CSQC payload to
+	// non-CSQC clients. Drop it and report (diagnostic: sv_csqcdebug).
+	if (sv.multicast.cursize > 0)
+	{
+		if ((int)sv_csqcdebug.value)
+			Con_DPrintf("CSQC: unflushed multicast (%d bytes) dropped (mod missed multicast())\n",
+			            sv.multicast.cursize);
+		SZ_Clear (&sv.multicast);
+		sv.multicast_csqc = false;
+	}
+#endif
 
 	// decide the simulation time
 	if (!sv.paused)
@@ -3358,6 +3854,13 @@ void SV_Frame (double time1)
 		svs.stats.count = 0;
 		svs.stats.demo = 0;
 	}
+
+	if ((int)sv_idlesleep.value > 0)
+		SV_IdleSleep();
+
+#ifdef SV_HAS_BROADCAST
+	SV_BroadcastUpdateServerList(false);
+#endif
 }
 
 /*
@@ -3380,6 +3883,7 @@ void SV_InitLocal (void)
 	extern	cvar_t	sv_friction;
 	extern	cvar_t	sv_waterfriction;
 	extern	cvar_t	sv_nailhack;
+	extern	cvar_t	sv_safestrafe;
 
 	extern cvar_t	sv_maxpitch;
 	extern cvar_t	sv_minpitch;
@@ -3410,17 +3914,41 @@ void SV_InitLocal (void)
 
 	packet_t *packet_freeblock; // initialise delayed packet free block
 
+	// First, as SV_InitOperatorCommands and the serverinfo cvars write to the serverinfo.
+	svs.info_size = Q_atoi(SERVERINFO_BYTELIMIT);
+	svs.info = Q_malloc(svs.info_size);
+	// Registration may adopt a value from the command line or a config without calling OnChange.
+	Cvar_Register (&sv_serverinfo_bytelimit);
+	{
+		qbool invalid = false;
+		OnChange_sv_serverinfo_bytelimit(&sv_serverinfo_bytelimit, sv_serverinfo_bytelimit.string, &invalid);
+		if (invalid) {
+			Cvar_Set(&sv_serverinfo_bytelimit, SERVERINFO_BYTELIMIT);
+		}
+	}
+
 	SV_InitOperatorCommands	();
 	SV_UserInit ();
+#ifdef SV_HAS_BROADCAST
+	SV_BroadcastInit ();
+#endif
 
 	Cvar_Register (&sv_getrealip);
 	Cvar_Register (&sv_maxdownloadrate);
 	Cvar_Register (&sv_serverip);
+	Cvar_Register (&sv_serverip6);
 	Cvar_Register (&sv_forcespec_onfull);
+	Cvar_Register (&sv_idlesleep);
+	Cvar_Register (&sv_serverinfo_priority);
 
 #ifdef SERVERONLY
 	Cvar_Register (&rcon_password);
 	Cvar_Register (&password);
+#endif
+
+#ifdef SV_HAS_BROADCAST
+	Cvar_Register (&sv_broadcast_enabled);
+	Cvar_Register (&sv_broadcast_sender_validation_enabled);
 #endif
 
 	Cvar_Register (&sv_hashpasswords);
@@ -3471,6 +3999,10 @@ void SV_InitLocal (void)
 	Cvar_Register (&maxspectators);
 	Cvar_Register (&maxvip_spectators);
 	Cvar_Register (&hostname);
+	Cvar_Register (&hostport);
+	Cvar_Register (&countrycode);
+	Cvar_Register (&city);
+	Cvar_Register (&coords);
 	Cvar_Register (&deathmatch);
 	Cvar_Register (&watervis);
 	Cvar_Register (&serverdemo);
@@ -3500,6 +4032,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&pm_pground);
 	Cvar_Register (&pm_airstep);
 	Cvar_Register (&pm_rampjump);
+	Cvar_Register (&sv_safestrafe);
 
 	Cvar_Register (&filterban);
 
@@ -3589,6 +4122,11 @@ void SV_InitLocal (void)
 
 	Cvar_Register(&sv_mod_extensions);
 
+#ifdef SV_HAS_CSQC
+	Cvar_Register (&sv_csqc_progname);
+	Cvar_Register (&sv_csqcdebug);
+#endif
+
 // QW262 -->
 	Cmd_AddCommand ("svadmin", SV_Admin_f);
 // <-- QW262
@@ -3642,6 +4180,9 @@ void SV_InitLocal (void)
 #ifdef FTE_PEXT_COLOURMOD
 	svs.fteprotocolextensions |= FTE_PEXT_COLOURMOD;
 #endif
+// FTE_PEXT_CSQC is NOT set here: it is added/removed per map in
+// SV_UpdateCSQCExtension() (sv_init.c) depending on whether a PR2 mod is loaded.
+
 #ifdef FTE_PEXT2_VOICECHAT
 	svs.fteprotocolextensions2 |= FTE_PEXT2_VOICECHAT;
 #endif
@@ -3665,8 +4206,8 @@ void SV_InitLocal (void)
 	svs.mvdprotocolextension1 |= MVD_PEXT1_SERVERSIDEWEAPON2;
 #endif
 
-	Info_SetValueForStarKey (svs.info, "*version", SERVER_NAME " " SERVER_VERSION, MAX_SERVERINFO_STRING);
-	Info_SetValueForStarKey (svs.info, "*z_ext", va("%i", SERVER_EXTENSIONS), MAX_SERVERINFO_STRING);
+	Info_SetValueForStarKey (svs.info, "*version", SERVER_NAME " " SERVER_VERSION, svs.info_size);
+	Info_SetValueForStarKey (svs.info, "*z_ext", va("%i", SERVER_EXTENSIONS), svs.info_size);
 
 	// init fraglog stuff
 	svs.logsequence = 1;
@@ -3871,7 +4412,7 @@ void OnChange_logdir_var (cvar_t *var, char *value, qbool *cancel)
 void OnChange_admininfo_var (cvar_t *var, char *value, qbool *cancel)
 {
 	if (value[0])
-		Info_SetValueForStarKey (svs.info, "*admin", value, MAX_SERVERINFO_STRING);
+		Info_SetValueForStarKey (svs.info, "*admin", value, svs.info_size);
 	else
 		Info_RemoveKey (svs.info, "*admin");
 }
@@ -3888,16 +4429,17 @@ void OnChange_qconsolelogsay_var (cvar_t *var, char *value, qbool *cancel)
 	logs[CONSOLE_LOG].log_level = Q_atoi(value);
 }
 
-#ifdef SERVERONLY
-
-void COM_Init (void)
+const char *SV_GetAdvertisedGamedir(void)
 {
-	Cvar_Register (&developer);
-	Cvar_Register (&version);
-	Cvar_Register (&sys_simulation);
+	const char *gamedir = Info_ValueForKey(svs.info, "*gamedir");
 
-	Cvar_SetROM(&version, SERVER_NAME " " SERVER_VERSION);
+	if (*gamedir) {
+		return gamedir;
+	}
+	return *com_gamedirfile ? com_gamedirfile : "qw";
 }
+
+#ifdef SERVERONLY
 
 //Free hunk memory up to host_hunklevel
 //Can only be called when changing levels!
@@ -3932,6 +4474,17 @@ void Host_InitMemory (int memsize)
 	Memory_Init (Q_malloc(memsize), memsize);
 }
 
+void Host_Error(char *error, ...)
+{
+	va_list args;
+	char message[1024];
+
+	va_start(args, error);
+	vsnprintf(message, sizeof(message), error, args);
+	va_end(args);
+	SV_Error("%s", message);
+}
+
 void Host_Init (int argc, char **argv, int default_memsize)
 {
 	extern int		hunk_size;
@@ -3943,14 +4496,16 @@ void Host_Init (int argc, char **argv, int default_memsize)
 
 	Host_InitMemory (default_memsize);
 
-	Con_Printf ("============= Starting %s =============\n", VersionStringFull());
-
 	Cbuf_Init ();
 	Cmd_Init ();
 	Cvar_Init ();
-	COM_Init ();
+	Con_Printf("Starting %s", VersionStringFull());
 
-	FS_Init ();
+	COM_Init ();
+	Cvar_Register(&version);
+	Cvar_SetROM(&version, SERVER_NAME " " SERVER_VERSION);
+
+	FS_InitFilesystem ();
 	NET_Init ();
 
 	Netchan_Init ();
@@ -3982,9 +4537,10 @@ void Host_Init (int argc, char **argv, int default_memsize)
 	Con_Printf ("www authentication disabled (no curl support)\n");
 #endif
 
+	Info_SetValueForStarKey(svs.info, "*gamedir", com_gamedirfile, svs.info_size);
 	Cbuf_InsertText ("exec server.cfg\n");
 
-	// process command line arguments
+	// Apply startup commands in argument order after server.cfg, as in MVDSV.
 	Cmd_StuffCmds_f ();
 	Cbuf_Execute ();
 
@@ -3992,14 +4548,13 @@ void Host_Init (int argc, char **argv, int default_memsize)
 
 	SV_Map(true);
 
-	// if a map wasn't specified on the command line, spawn mvdsv-kg map
-	if (sv.state == ss_dead)
-	{
-		Cmd_ExecuteString ("map mvdsv-kg");
+#ifdef SV_PREFERRED_STARTMAP
+	if (sv.state == ss_dead) {
+		Cmd_ExecuteString("map " SV_PREFERRED_STARTMAP);
 		SV_Map(true);
 	}
-
-	// last resort - start map
+#endif
+	// Fall back to the start map if the server still has no active map.
 	if (sv.state == ss_dead)
 	{
 		Cmd_ExecuteString ("map start");
@@ -4008,13 +4563,6 @@ void Host_Init (int argc, char **argv, int default_memsize)
 
 	if (sv.state == ss_dead)
 		SV_Error ("Couldn't spawn a server");
-
-#if defined (_WIN32) && !defined(_CONSOLE)
-	{
-		void SetWindowText_(char*);
-		SetWindowText_(va(SERVER_NAME ":%d - QuakeWorld server", NET_UDPSVPort()));
-	}
-#endif
 }
 
 #endif // SERVERONLY

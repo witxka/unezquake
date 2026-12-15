@@ -1788,7 +1788,7 @@ static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float sca
 	 * write) after the aliases and the viewmodel, exactly like GL. */
 	vert = R_Sprite3DAddEntrySpecific(SPRITE3D_ENTITIES, 4, texture);
 	if (vert) {
-		R_Sprite3DRender(vert, origin, up, right, scale, -scale, -scale, scale, 1, 1, 0);
+		R_Sprite3DRender(vert, origin, up, right, scale, -scale, -scale, scale, 1, 1, 0, 1);
 	}
 }
 

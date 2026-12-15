@@ -26,13 +26,20 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "pr2.h"
 #include "g_public.h"
 #endif
-#ifndef SERVERONLY
-#include "qtv.h"
+
+// FTE's MAX_SSPARTICLESPRE: svc_fte_precache and the client keep 1024
+#define MAX_PARTICLE_PRECACHE 1024
+
+// The server can send CSQC stats in slots 32 through 255.
+#ifdef SV_HAS_CSQC
+#define MAX_SV_STATS 256
+#else
+#define MAX_SV_STATS MAX_WIRE_STATS
 #endif
 
 #define CHAT_ICON_EXPERIMENTAL 1
 
-#define	MAX_MASTERS 8 // max recipients for heartbeat packets
+#define	MAX_MASTERS 16 // max recipients for heartbeat packets
 
 #define	MAX_SIGNON_BUFFERS 16
 
@@ -75,7 +82,7 @@ typedef struct
 	byte		*checkpvs;			// map-owned copy for the current checkclient selection
 	double		lastchecktime;			// for monster ai
 
-	qbool		paused;				// are we paused?
+	int			paused;				// pause bits: 1=normal, 2=auto (single player), 3=both
 	double		pausedsince;		// Sys_DoubleTime() when pause started
 
 	qbool		loadgame;			// handle connections specially
@@ -105,6 +112,11 @@ typedef struct
 
 	int         max_edicts;         // might not MAX_EDICTS if mod allocates memory
 
+	// particle effect names for svc_fte_precache, at indices
+	// 1..particle_precache_count; index 0 means no effect
+	char		particle_precache[MAX_PARTICLE_PRECACHE][MAX_QPATH];
+	int         particle_precache_count;
+
 	byte		*pvs, *phs;			// fully expanded and decompressed
 
 	// added to every client's unreliable buffer each frame, then cleared
@@ -118,10 +130,17 @@ typedef struct
 	// the multicast buffer is used to send a message to a set of clients
 	sizebuf_t	multicast;
 	byte		multicast_buf[MAX_MSGLEN];
+#ifdef SV_HAS_CSQC
+	// set when a mod's multicast starts with svc_fte_cgamepacket (the first
+	// byte of a fresh buffer); PF2_multicast then dispatches it through
+	// SV_CSQCMulticast so only CSQC clients receive it. Cleared on every
+	// multicast dispatch.
+	qbool		multicast_csqc;
+#endif
 
 	// the signon buffer will be sent to each client as they connect
 	// includes the entity baselines, the static entities, etc
-	// large levels will have >MAX_DATAGRAM sized signons, so 
+	// large levels will have >MAX_DATAGRAM sized signons, so
 	// multiple signon messages are kept
 	sizebuf_t      signon;
 	unsigned int   num_signon_buffers;
@@ -132,7 +151,66 @@ typedef struct
 
 	entity_state_t static_entities[MAX_STATIC_ENTITIES];
 	int            static_entity_count;
+#ifdef SV_HAS_CSQC
+	unsigned int	csqcchecksum;
+#endif
 } server_t;
+
+#ifdef SV_HAS_CSQC
+
+#define MSG_CSQC		5		// for csqc (pr2_cmds.c WriteDest2)
+
+// CSQC stat wire opcodes for fractional/string stats (svc_fte_updatestatstring/
+// updatestatfloat 78/79) come from qwprot (upstream master d29fbd4+). mvdsv emits
+// them (live clients and, under sv_mvd_csqc, MVD/QTV).
+
+// per-entity CSQC delta flags, mirror of FTE server.h SENDFLAGS_*
+#define SENDFLAGS_PRESENT	0x1u	// this entity is present on that client
+#define SENDFLAGS_REMOVED	0x2u	// to handle remove packetloss
+#define SENDFLAGS_RESERVED	(SENDFLAGS_PRESENT|SENDFLAGS_REMOVED)
+#define SENDFLAGS_SHIFT		2u
+#define SENDFLAGS_USABLE	(~(uint64_t)SENDFLAGS_RESERVED)	// bits actually safe in a float
+
+// per-frame CSQC resend log: which entities were updated into which outgoing
+// datagram, so a lost packet re-flags them (FTE SV_CSQC_DroppedPacket). Each
+// entry stores the entity number plus CSQC_LOG_REMOVE; on drop the entity is
+// OR'ed with SENDFLAGS_REMOVED (a lost remove) or SENDFLAGS_USABLE (a send).
+#define CSQC_LOG_MAX		64
+typedef unsigned short	csqc_log_t;
+#define CSQC_LOG_REMOVE		0x8000	// entry flag: this logged update was a remove
+
+// CSQC pvsflags (FTE server.h): the low 2 bits select the visibility mode,
+// 0x80 suppresses the automatic remove when the entity leaves the PVS.
+#define PVSF_NORMALPVS		0x0
+#define PVSF_NOTRACECHECK	0x1
+#define PVSF_USEPHS			0x2
+#define PVSF_IGNOREPVS		0x3
+#define PVSF_MODE_MASK		0x3
+#define PVSF_NOREMOVE		0x80
+
+// sv_ents.c
+extern sizebuf_t csqcmsgbuffer;
+void SV_FreeCSQCList (void);   // release the per-frame CSQC PVS entity list
+// sv_main.c
+extern cvar_t sv_csqcdebug;
+// sv_init.c
+qbool SV_CSQCActive (void);   // true for a PR2 mod (native/QVM), or PR1 progs with a csprogs loaded
+void SV_UpdateCSQCExtension (void); // set/clear FTE_PEXT_CSQC in svs.fteprotocolextensions by mod type
+// sv_send.c
+void SV_ClearQCStats (void);
+void SV_QCStatFieldIdx (int type, unsigned int fieldindex, int statnum);
+void SV_QCStatPtr (int type, void *ptr, int statnum);
+void SV_QCStatGlobal (int type, const char *name, int statnum);
+void SV_UpdateQCStats (edict_t *ent, int *statsi, float *statsf, const char **statss);
+// CSQC stat wire kinds: drives the emit opcode for a statnum
+#define QCSTAT_KIND_INT		0
+#define QCSTAT_KIND_FLOAT	1
+#define QCSTAT_KIND_STRING	2
+int SV_QCStatKind (int statnum);
+// sv_user.c - state of the qcrequest (sendevent) currently being dispatched
+const char *SV_QCRequestName (void);	// event name (via trap_Argv(0) in the game)
+int SV_QCRequestArg (int idx, void *dst, size_t dstsize);	// copies arg, returns QCREQ_T_* / -1
+#endif
 
 #define	NUM_SPAWN_PARMS 16
 
@@ -173,6 +251,16 @@ typedef struct
 // }
 
 	sv_packet_entities_t	entities;
+
+#ifdef SV_HAS_CSQC
+	// outgoing sequence this frame was built for (0 if unused); lets
+	// SV_CSQC_DroppedPacket skip stale slots (FTE checks frame->sequence).
+	int				sequence;
+	// CSQC entities emitted in this frame's datagram (see CSQC_LOG_MAX).
+	int				csqc_lognum;
+	qbool			csqc_log_overflow;
+	csqc_log_t		csqc_log[CSQC_LOG_MAX];
+#endif
 } client_frame_t;
 
 typedef struct
@@ -193,6 +281,19 @@ typedef struct
 #ifdef MVD_PEXT1_SERVERSIDEWEAPON
 #define MAX_WEAPONSWITCH_OPTIONS    10
 #endif
+
+// Serverinfo keys still to send, from pos to len of the size bytes at data. An entry is the
+// length of the value the receiver holds for the key, an int, then the key and a zero.
+typedef struct serverinfo_keys_s {
+	char			*data;
+	size_t			pos, len, size;
+} serverinfo_keys_t;
+
+// keys[0] holds the keys whose value in the serverinfo is not longer than the receiver's, keys[1]
+// the others, sent only when keys[0] is empty, so a receiver as large as the server has room.
+typedef struct serverinfo_queue_s {
+	serverinfo_keys_t	keys[2];
+} serverinfo_queue_t;
 
 typedef struct client_s
 {
@@ -218,12 +319,15 @@ typedef struct client_s
 	int				antilag_position_next;
 
 	struct sv_rd_state_s *rd;            // RD-only pending entity state and resend history.
+
 	usercmd_t		lastcmd;			// for filling in big drops and partial predictions
 	double			localtime;			// of last message
 	qbool			jump_held;
 
 	float			maxspeed;			// localized maxspeed
 	float			entgravity;			// localized ent gravity
+	int				pm_waterlevel;		// waterlevel and watertype the last move wrote to the edict
+	int				pm_watertype;
 
 	edict_t			*edict;				// EDICT_NUM(clientnum+1)
 #ifdef USE_PR2
@@ -249,6 +353,11 @@ typedef struct client_s
 
 	char			stufftext_buf[MAX_STUFFTEXT];
 
+	// the fullserverinfo string of the last Cmd_New_f, which Cmd_Begin_f completes
+	char			serverinfo_sent[MAX_FULLSERVERINFO_STRING];
+	// serverinfo keys still to send to the client, a few each frame
+	serverinfo_queue_t	serverinfo_queue;
+
 	// Use SV_ClientConnectedTime & SV_ClientGameTime instead
 	double          connection_started_realtime; // or time of disconnect for zombies
 	double          connection_started_curtime;  // like connection_started but curtime (not affected by pause)
@@ -267,7 +376,12 @@ typedef struct client_s
 	// client known data for deltas
 	int				old_frags;
 
-	int				stats[MAX_CL_STATS];
+	int				stats[MAX_SV_STATS];
+
+#ifdef SV_HAS_CSQC
+	float			statsf[MAX_SV_STATS];	// last emitted float stat value
+	char			*statss[MAX_SV_STATS];	// last emitted string stat (host copy, Q_strdup)
+#endif
 
 	double			lastservertimeupdate;		// last realtime we sent STAT_TIME to the client
 
@@ -358,6 +472,13 @@ typedef struct client_s
 	} voice_target;
 #endif
 
+#ifdef SV_HAS_CSQC
+	qbool			csqcactive;
+	uint64_t		*pendingcsqcbits;	// per-entity CSQC delta bits, size max_net_ents
+	int				max_net_ents;		// actual size of pendingcsqcbits
+	int				csqc_lastack;		// last outgoing seq known acknowledged (loss recovery)
+#endif
+
 	//===== NETWORK ============
 	qbool           process_pext;             // true if we wait for reply from client on "cmd pext" command.
 	int             chokecount;
@@ -384,7 +505,7 @@ typedef struct client_s
 	// server-side weapons extension
 	int             weaponswitch_sequence_set; // need to remember what packet current choices were sent in for forgetorder
 	qbool           weaponswitch_pending;
-	qbool           weaponswitch_hide;         // automatically flick back when not firing
+	int             weaponswitch_hide;         // 0=none, 1=hide axe, 2=hide SG
 	qbool           weaponswitch_hide_on_death;// switch back to 2 1 when dying
 	qbool           weaponswitch_wasfiring;    // fire pressed on previous frame (will only hide if so)
 
@@ -395,7 +516,22 @@ typedef struct client_s
 #endif
 
 	qbool           mvd_write_usercmds;
+
+	// Safestrafe enforcement state
+	struct {
+		int      pending_frames;    // Frames of forced stop remaining
+		float    pending_direction; // Desired sidemove after stop
+		int      stop_frames;       // Accumulated frames with sidemove=0
+		float    last_sidemove;     // Previous frame's sidemove value
+	} safestrafe;
 } client_t;
+
+#ifdef SV_HAS_CSQC
+// sv_ents.c
+void SV_ProcessSendFlags (client_t *c);
+void SV_CleanupEnts (void);
+#endif
+int SV_EdictTrans(edict_t *ent);
 
 // a client can leave the server in one of four ways:
 // dropping properly by quiting or disconnecting
@@ -449,7 +585,7 @@ typedef struct
 typedef struct mvdpendingdest_s
 {
 	qbool error; //disables writers, quit ASAP.
-	int socket;
+	socket_t socket;
 
 	char inbuffer[2048];
 	char outbuffer[2048];
@@ -481,8 +617,9 @@ typedef struct mvddest_s
 	socket_t socket;
 	FILE *file;
 
-	char name[MAX_QPATH];
-	char path[MAX_QPATH];
+	char *record_path; // owns the path used to open the MVD file
+	char *record_relpath; // owns the game-relative path passed to the finish script
+	char *name; // basename within record_path
 
 	char *cache;
 	int cacheused; // queued cache bytes
@@ -532,8 +669,13 @@ typedef struct
 
 	qbool			fixangle[MAX_CLIENTS];
 
-	int				stats[MAX_CLIENTS][MAX_CL_STATS];
+	int				stats[MAX_CLIENTS][MAX_SV_STATS];
 	qbool			resend_player_stats[MAX_CLIENTS]; // A new occupant or role needs full HUD stats.
+
+#ifdef SV_HAS_CSQC
+	float			statsf[MAX_CLIENTS][MAX_SV_STATS];
+	char			*statss[MAX_CLIENTS][MAX_SV_STATS];
+#endif
 
 	int				parsecount;  // current frame, to which we add demo data
 	int				lastwritten; // lastwriten frame
@@ -580,13 +722,13 @@ typedef struct
 {
 	netadr_t		adr;
 	int				challenge;
-	int				time;
+	double				time;
 } challenge_t;
 
 // TCPCONNECT -->
 typedef struct svtcpstream_s
 {
-	int                     socketnum;                         // socket
+	socket_t                socketnum;                         // socket
 	qbool                   waitingforprotocolconfirmation;    // wait for "qizmo\n", first 6 bytes before confirming that is tcpconnection
 	int                     inlen;                             // how much bytes we have in inbuffer
 	char                    inbuffer[1500];                    // recv buffer
@@ -608,7 +750,6 @@ typedef struct
 	socket_t		socketip;		// main server UDP socket.
 
 // TCPCONNECT -->
-	int				sockettcp;		// server TCP socket, used for QTV/TCPCONNECT.
 	svtcpstream_t *	tcpstreams;
 // <-- TCPCONNECT
 
@@ -619,7 +760,8 @@ typedef struct
 	int             heartbeat_sequence;
 	svstats_t       stats;
 
-	char            info[MAX_SERVERINFO_STRING];
+	char            *info;          // the serverinfo, info_size bytes
+	int             info_size;      // sv_serverinfo_bytelimit
 
 #ifdef PROTOCOL_VERSION_FTE
 	unsigned int fteprotocolextensions;
@@ -732,6 +874,7 @@ extern	cvar_t	sv_maxspeed;
 extern	cvar_t	sv_mintic, sv_maxtic, sv_maxfps;
 extern	cvar_t	sv_calcphs;
 extern	cvar_t	sv_antilag, sv_antilag_no_pred, sv_antilag_projectiles;
+extern	cvar_t	sv_serverinfo_priority;
 
 extern	int current_skill;
 
@@ -739,6 +882,7 @@ extern	cvar_t	spawn;
 extern	cvar_t	teamplay;
 extern	cvar_t	serverdemo;
 extern	cvar_t	deathmatch;
+extern	cvar_t	watervis;
 extern	cvar_t	fraglimit;
 extern	cvar_t	timelimit;
 extern	cvar_t	skill;
@@ -760,6 +904,9 @@ extern	char		localmodels[MAX_MODELS][MODEL_NAME_LEN]; // inline model names for 
 extern  ctxinfo_t _localinfo_;
 
 extern	qbool		sv_error;
+#ifdef SERVERONLY
+extern cvar_t sys_restart_on_error;
+#endif
 
 extern char			master_rcon_password[128];
 
@@ -771,6 +918,7 @@ extern char			master_rcon_password[128];
 
 /* Map-latched entity capacity policy. */
 extern cvar_t sv_maxedicts;
+int SV_MapEdictCapacity(qbool map_loaded);
 qbool SV_EntityCapacityRequiresRD(void);
 
 extern	double	realtime; // not bounded in any way, changed at start of every frame, never reset
@@ -782,12 +930,17 @@ typedef enum {
 
 typedef struct
 {
-	unsigned	mask;
-	unsigned	compare;
+	netadr_t	address;
+	byte		mask[16];
+	unsigned	prefix; // IPv6 prefix length
 	int			level;
 	double		time; // for ban expiration
 	ipfiltertype_t type;
 } ipfilter_t;
+
+qbool StringToFilter(const char *text, ipfilter_t *filter);
+qbool SV_FilterMatches(const ipfilter_t *filter, const netadr_t *address);
+const char *SV_FilterString(const ipfilter_t *filter);
 
 //bliP: penalty filters ->
 typedef enum {
@@ -797,7 +950,7 @@ typedef enum {
 
 typedef struct
 {
-	byte		ip[4];
+	netadr_t	address;
 	double		time;
 	filtertype_t	type;
 } penfilter_t;
@@ -806,6 +959,14 @@ typedef struct
 void SV_Frame (double time);
 void SV_FinalMessage (const char *message);
 void SV_DropClient (client_t *drop);
+
+#ifdef SV_HAS_CSQC
+// sv_ents.c - CSQC loss recovery (FTE SV_AckEntityFrame / SV_CSQC_DroppedPacket)
+void SV_AckEntityFrame (client_t *client, int framenum);
+void SV_CSQC_DroppedPacket (client_t *client, int sequence);
+// sv_send.c - emit CSQC stats 32..255 to this destination (live client / recorder)
+qbool SV_WantsQCStats (client_t *client);
+#endif
 
 int SV_CalcPing (client_t *cl);
 void SV_FullClientUpdate (client_t *client, sizebuf_t *buf);
@@ -853,12 +1014,14 @@ void SV_RemoveIPFilter (int i);
 //static void SV_IPCopy (byte *dest, byte *src);
 void SV_SavePenaltyFilter (client_t *cl, filtertype_t type, double pentime);
 double SV_RestorePenaltyFilter (client_t *cl, filtertype_t type);
+qbool SV_HasIPv4RealIP(const client_t *cl);
 
 qbool SV_FilterPacket (void);
 void SV_SendBan (void);
 qbool GameStarted(void);
 //<-
 void SV_Script_f (void);
+void SV_RunScript(const char *arg_prefix);
 int SV_GenerateUserID (void);
 
 //
@@ -876,6 +1039,7 @@ void SV_SpawnServer (char *server, qbool devmap, char* entityfile, qbool loading
 void SV_ProgStartFrame (qbool isBotFrame);
 void SV_Physics (void);
 void SV_CheckVelocity (edict_t *ent);
+float SV_EntGravity (edict_t *ent);
 void SV_AddGravity (edict_t *ent, float scale);
 qbool SV_RunThink (edict_t *ent);
 void SV_Physics_Toss (edict_t *ent);
@@ -897,6 +1061,12 @@ qbool SV_AddToRedirect(char *msg);
 
 void SV_Multicast(vec3_t origin, int to);
 void SV_MulticastEx(vec3_t origin, int to, const char *cl_reliable_key);
+#ifdef SV_HAS_CSQC
+// dispatch a mod's CSQC multicast (svc_fte_cgamepacket) to CSQC clients only
+void SV_CSQCMulticast(vec3_t origin, int to);
+// send to clients that negotiated FTE_PEXT_CSQC (particle messages); rd may be NULL
+void SV_PextCSQCMulticast(vec3_t origin, int to, const sizebuf_t *legacy, const sizebuf_t *rd);
+#endif
 // Send a PHS rail effect using each recipient's wire format.
 void SV_RailTrail(vec3_t start, vec3_t end, int player, int color);
 // Queue a reliable NQ beam for spawned clients after earlier broadcasts.
@@ -904,7 +1074,6 @@ void SV_SendNQBeam(int entity, const byte *coordinates);
 void SV_SendNQExplosion2(const byte *payload);
 void SV_MulticastNQMessage(byte *data, int length);
 void SV_StartParticle(vec3_t org, vec3_t dir, int color, int count, int replacement_te, int replacement_count);
-/* Count a dense sound catalog without reading beyond a full precache array. */
 int SV_SoundPrecacheCount(char *const *sounds, int capacity);
 // Resolve a precached ambient sample without reordering the catalog; -1 if missing.
 int SV_AmbientSoundIndex(const char *sample);
@@ -921,6 +1090,12 @@ void SV_BroadcastPrintf(int level, char *fmt, ...);
 #define BPRINT_IGNORECONSOLE (1<<3) // broad cast print will not be put in server console
 void SV_BroadcastPrintfEx (int level, int flags, char *fmt, ...);
 void SV_BroadcastCommand (char *fmt, ...);
+// Queues a key for a receiver that holds a value of held characters for it, where the serverinfo
+// holds one of now, 0 for none; a queued key keeps its held and moves only when it changes side.
+void SV_QueueServerinfoKey (serverinfo_queue_t *queue, const char *key, int held, int now);
+// Empties a queue of serverinfo keys and frees it.
+void SV_ClearServerinfoQueue (serverinfo_queue_t *queue);
+int SV_ItemsStat (edict_t *ent);
 void SV_SendClientMessages (void);
 void SV_SendDemoMessage(void);
 void SV_SendMessagesToAll (void);
@@ -932,10 +1107,12 @@ void SV_FindModelNumbers (void);
 //
 qbool SV_CheckClientMapSupport(client_t *client);
 void SV_ExecuteClientMessage (client_t *cl);
+void SV_ExecuteUserCommandFromProgs(client_t *client, char *s);
 void SV_UserInit (void);
 void SV_TogglePause (const char *msg, int bit);
 void ProcessUserInfoChange (client_t* sv_client, const char* key, const char* old_value);
 void SV_RotateCmd(client_t* cl, usercmd_t* cmd);
+double SV_ClientAntilagRewindMsec (client_t *cl);	// ms sv_antilag rewinds the world for this client
 
 #ifdef FTE_PEXT2_VOICECHAT
 void SV_VoiceInitClient(client_t *client);
@@ -947,7 +1124,11 @@ void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf);
 //
 void SV_Status_f (void);
 void SV_ServerinfoChanged (char *key, char *string);
-void SV_SendServerInfoChange (char *key, char *value);
+// Queues a changed key for the receivers; held is the length of the value it had before.
+void SV_SendServerInfoChange (char *key, int held);
+// Writes a fullserverinfo stufftext to msg that leaves reserve bytes of it free. The
+// string, in the order of sv_serverinfo_priority, is kept in first, size bytes.
+void SV_WriteFullServerinfo (sizebuf_t *msg, char *first, int size, int reserve);
 void SV_KickClient(client_t* client, const char* reason);
 
 //
@@ -1027,7 +1208,8 @@ void SV_MVD_FlushCurrentFrame(void);
 qbool SV_MVD_WriteRDMessage(sizebuf_t *msg, qbool initial);
 
 mvddest_t	*DestByName (char *name);
-void		DestClose (mvddest_t *d, qbool destroyfiles);
+qbool		DestClose (mvddest_t *d, qbool destroyfiles);
+const char *SV_GetAdvertisedGamedir(void);
 
 int DemoWriteDest (void *data, int len, mvddest_t *d);
 
@@ -1039,6 +1221,9 @@ extern cvar_t	sv_demoMaxDirSize;
 extern cvar_t	sv_demoClearOld;
 extern cvar_t	sv_demoDir;
 extern cvar_t	sv_demoDirAlt;
+const char *SV_DemoPathRoot(const char **directory);
+char *SV_DemoDirPath(void);
+qbool SV_FormatDemoPath(char *path, size_t size, const char *directory, const char *filename);
 extern cvar_t	sv_demofps;
 extern cvar_t	sv_demoPings;
 extern cvar_t	sv_demoMaxSize;
@@ -1062,7 +1247,7 @@ char *SV_MVDNum(int num);
 //
 
 char	*SV_PrintTeams (void);
-void	Run_sv_demotxt_and_sv_onrecordfinish (const char *dest_name, const char *dest_path, qbool destroyfiles);
+void	SV_RunOnRecordFinish(char *relpath, qbool destroyfiles);
 qbool	SV_DirSizeCheck (void);
 char	*SV_CleanName (unsigned char *name);
 int     Dem_CountPlayers (void);
@@ -1084,6 +1269,7 @@ void	SV_MVDInfo_f (void);
 void	SV_LastScores_f (void);
 char*   SV_MVDName2Txt (const char *name);
 void SV_MVDEmbedInfo_f(void);
+void SV_MVDEmbedStartTimestamp(void);
 
 //
 // sv_demo_qtv.c
@@ -1099,9 +1285,11 @@ void SV_QTV_ShutdownReverse(void);
 
 void DemoWriteQTV (sizebuf_t *msg);
 void QTVsv_FreeUserList(mvddest_t *d);
-void QTV_Streams_List (void);
+int QTV_Streams_List (qbool print);
 void QTV_Streams_UserList (void);
+void QTV_Client_UserList (client_t *client);
 const char* SV_MVDDemoName(void);
+qbool SV_FormatActiveDemoTxtPath(char *path, size_t size);
 
 //
 // sv_login.c
@@ -1128,15 +1316,15 @@ void SV_Heartbeat_f (void);
 void Master_Shutdown (void);
 void Master_Heartbeat (void);
 
-// sv_save.c 
-void SV_SaveGame_f (void); 
-void SV_LoadGame_f (void); 
+// sv_save.c
+void SV_SaveGame_f (void);
+void SV_LoadGame_f (void);
 
 //
 void SV_WriteDelta(client_t* client, entity_state_t *from, entity_state_t *to, sizebuf_t *msg, qbool force);
 qbool SV_SkipCommsBotMessage(client_t* client);
 
-// 
+//
 #ifdef SERVERONLY
 #include "central.h"
 #else
@@ -1151,8 +1339,8 @@ double SV_ClientConnectedTime(client_t* client);    // real-world time passed
 double SV_ClientGameTime(client_t* client);         // affected by pause
 void SV_SetClientConnectionTime(client_t* client);
 
-#ifdef SERVERONLY
-// mvdsv not changed over to enums yet, which was more about documentation
+#ifndef EZQUAKE_CMDLINE_PARAMS_H
+// MVDSV looks up command-line parameters by name.
 #define SV_CommandLineEnableCheats() (COM_CheckParm("-cheats"))
 #define SV_CommandLineEnableLocalCommand() (COM_CheckParm("-enablelocalcommand"))
 #define SV_CommandLineDemoCacheArgument() (COM_CheckParm("-democache"))

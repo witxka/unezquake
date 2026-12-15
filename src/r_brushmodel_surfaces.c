@@ -32,6 +32,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_lightmaps.h"
 #include "r_trace.h"
 #include "r_renderer.h"
+#include "csqc_client.h"
 
 // Move to API
 void GLC_ClearTextureChains(void);
@@ -246,6 +247,7 @@ void R_RecursiveWorldNode(mnode_t *node, int clipflags)
 	if (c) {
 		qbool turbSurface;
 		qbool alphaSurface;
+		float turbAlpha;
 
 		surf = cl.worldmodel->surfaces + node->firstsurface;
 
@@ -281,11 +283,12 @@ void R_RecursiveWorldNode(mnode_t *node, int clipflags)
 				}
 			}
 			else if (turbSurface) {
-				if (r_fastturb.integer && r_refdef2.wateralpha == 1) {
+				turbAlpha = R_TurbTextureAlpha(surf->texinfo->texture);
+				if (r_fastturb.integer && turbAlpha == 1) {
 					chain_surfaces_simple_drawflat(&cl.worldmodel->drawflat_chain, surf);
 					cl.worldmodel->drawflat_todo = true;
 				}
-				else if (r_refdef2.solidTexTurb && R_UseModernOpenGL()) {
+				else if (turbAlpha == 1 && R_UseModernOpenGL()) {
 					chain_surfaces_simple(&surf->texinfo->texture->texturechain, surf);
 				}
 				else {
@@ -347,6 +350,10 @@ void R_CreateWorldTextureChains(void)
 		//set up texture chains for the world
 		R_RecursiveWorldNode(cl.worldmodel->nodes, 15);
 
+		// CSQC makestatic entities, linked with the efrag statics collected above
+		// while the frustum and leaf marks are current.
+		CSQCVM_LinkStatics();
+
 		// these are rendered later now, so we can process earlier
 		R_RenderDlights();
 
@@ -364,7 +371,8 @@ void R_DrawWorld(void)
 
 	renderer.DrawWorld();
 
-	if (r_refdef2.wateralpha == 1) {
+	// The modern renderer's water chain only holds translucent liquids, drawn with the entities
+	if (r_refdef2.wateralpha == 1 && !R_UseModernOpenGL()) {
 		renderer.DrawWaterSurfaces();
 	}
 	R_TraceLeaveNamedRegion();

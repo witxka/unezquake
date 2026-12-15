@@ -33,7 +33,7 @@ typedef struct cnode_s {
 
 	// node specific
 	mplane_t           *plane;
-	struct cnode_s     *children[2];	
+	struct cnode_s     *children[2];
 } cnode_t;
 
 typedef struct cleaf_s {
@@ -443,7 +443,6 @@ int CM_PVSRowBytes(void)
 	return map_vis_rowbytes;
 }
 
-
 /*
 ** only the server may call this
 */
@@ -621,10 +620,37 @@ static void CM_LoadEntities (byte *buffer, int length)
 		map_entitystring = NULL;
 		return;
 	}
-	map_entitystring = (char *) Hunk_AllocName (length, loadname);
+	map_entitystring = (char *) Hunk_AllocName (length + 1, loadname);
 	memcpy (map_entitystring, buffer, length);
+	map_entitystring[length] = '\0';
 }
 
+
+/*
+=================
+CM_SubmodelHeadNode
+
+Checks the head node of hull hullnum of submodel modelnum: a node, or
+contents when negative. Hull 0 must have a node, as the renderer requires.
+qbsp gives a hull that is a single leaf the number of nodes written before
+it, which is one past the last node when no model with nodes follows; such
+a hull is empty. A Quake map leaves hull 3 unused, and some compilers write
+garbage there.
+=================
+*/
+static int CM_SubmodelHeadNode (int modelnum, int hullnum, int headnode)
+{
+	int count = (hullnum == 0) ? numnodes : numclipnodes;
+
+	if (hullnum == 3 && !map_halflife)
+		return headnode;
+	if (headnode == count)
+		return CONTENTS_EMPTY;
+	if (headnode > count || (hullnum == 0 && headnode < 0))
+		Host_Error ("CM_LoadMap: model %d has bad head node %d in hull %d (%d nodes)", modelnum, headnode, hullnum, count);
+
+	return headnode;
+}
 
 /*
 =================
@@ -666,7 +692,7 @@ static void CM_LoadSubmodels (byte *buffer, int length)
 		for (j = 0; j < MAX_MAP_HULLS; j++) {
 			out->hulls[j].planes = map_planes;
 			out->hulls[j].clipnodes = map_clipnodes;
-			out->hulls[j].firstclipnode = LittleLong (in->headnode[j]);
+			out->hulls[j].firstclipnode = CM_SubmodelHeadNode (i, j, LittleLong (in->headnode[j]));
 			out->hulls[j].lastclipnode = numclipnodes - 1;
 		}
 
@@ -700,8 +726,9 @@ static void CM_LoadSubmodels (byte *buffer, int length)
 CM_SetParents
 
 Sets the node and leaf parents, walking the node trees from node 0 and from
-every submodel's headnode without recursion. Rejects a node reached twice and
-trees deeper than MAX_NODE_DEPTH. Call after CM_LoadSubmodels.
+every submodel's headnode without recursion. Rejects a node reached twice,
+trees deeper than MAX_NODE_DEPTH, and a world tree that reaches a leaf past
+the visible leafs, which have no visibility row. Call after CM_LoadSubmodels.
 =================
 */
 #define MAX_NODE_DEPTH 4096
@@ -732,8 +759,13 @@ static void CM_SetParents (void)
 			for (j = 0; j < 2; j++) {
 				child = node->children[j];
 				child->parent = node;
-				if (child->contents < 0)
+				if (child->contents < 0) {
+					num = (cleaf_t *)child - map_leafs;
+					if (i < 0 && num > visleafs)
+						Host_Error ("CM_LoadMap: world node %d reaches leaf %d past the %d visible leafs",
+							(int)(node - map_nodes), num, visleafs);
 					continue; // leafs may be shared
+				}
 
 				num = child - map_nodes;
 				if (depth[num])
@@ -873,7 +905,11 @@ static void CM_LoadNodes (byte *buffer, int length)
 
 		for (j=0 ; j<2 ; j++)
 		{
-			p = LittleShort (in->children[j]);
+			// Read the child unsigned so that a map may have more than 32767
+			// nodes; a value past the last node is a leaf.
+			p = (unsigned short)LittleShort (in->children[j]);
+			if (p >= count)
+				p -= 0x10000;
 			out->children[j] = CM_NodeChild(p);
 		}
 	}
@@ -1053,8 +1089,14 @@ static void CM_LoadClipnodes(byte *buffer, int length)
 		out->planenum = LittleLong(in->planenum);
 		if (out->planenum < 0 || out->planenum >= numplanes)
 			Host_Error("CM_LoadMap: clipnode %d has bad plane %d (%d planes)", i, out->planenum, numplanes);
-		out->children[0] = LittleShort(in->children[0]);
-		out->children[1] = LittleShort(in->children[1]);
+		// Read the children unsigned so that a map may have more than 32767
+		// clipnodes; a value past the last clipnode is a negative contents.
+		out->children[0] = (unsigned short)LittleShort(in->children[0]);
+		out->children[1] = (unsigned short)LittleShort(in->children[1]);
+		if (out->children[0] >= count)
+			out->children[0] -= 0x10000;
+		if (out->children[1] >= count)
+			out->children[1] -= 0x10000;
 	}
 }
 
@@ -1152,7 +1194,7 @@ static void CM_LoadPhysicsNormals(byte *physnormals, int len_physnormals)
 
 		mark = Hunk_LowMark();
 		snprintf(extfile, sizeof(extfile), "maps/%s.qpn", loadname);
-		data = FS_LoadHunkFile(extfile, &extfilesize);
+		data = FS_LoadGameHunkFile(extfile, &extfilesize);
 		if (data) {
 			if (CM_LoadPhysicsNormalsData(data, extfilesize)) {
 				Con_Printf("Loading external physics normals\n");
@@ -1425,7 +1467,7 @@ static vfsfile_t *CM_OpenMap(char *name, dheader_t *header)
 	vfsfile_t *vf;
 	int i, read;
 
-	vf = FS_OpenVFS(name, "rb", FS_ANY); // FIXME: should be FS_GAME.
+	vf = FS_OpenVFS(name, "rb", FS_GAME);
 	if (!vf) {
 		Host_Error ("CM_OpenMap: %s not found", name);
 	}
@@ -1457,7 +1499,8 @@ static vfsfile_t *CM_OpenMap(char *name, dheader_t *header)
 	  break;
 	default:
 		VFS_CLOSE(vf);
-		Host_Error ("CM_OpenMap: %s has wrong version number (%i should be %i)", name, i, Q1_BSPVERSION);
+		Host_Error ("CM_OpenMap: %s has wrong version number (%i should be %i (Quake), %i (HalfLife), %i (BSP2) or %i (2PSB))",
+			name, header->version, Q1_BSPVERSION, HL_BSPVERSION, Q1_BSPVERSION2, Q1_BSPVERSION29a);
 		break;
 	}
 
@@ -1728,6 +1771,12 @@ static int CM_BSPX_FindOffset(dheader_t *header, int filesize)
 		return -1;
 	}
 
+	// FTE and ericw-tools put the BSPX header at the next 4-byte boundary
+	xofs = (xofs + 3) & ~3;
+	if (xofs + sizeof(bspx_header_t) > filesize) {
+		return -1;
+	}
+
 	return xofs;
 }
 
@@ -1740,7 +1789,7 @@ static qbool CM_BSPX_LoadLumps(bspx_lump_t *lump, int numlumps, int filesize)
 		lump->lumpname[sizeof(lump->lumpname) - 1] = '\0'; // make sure it ends with zero
 		lump->fileofs = LittleLong(lump->fileofs);
 		lump->filelen = LittleLong(lump->filelen);
-		if (lump->fileofs < 0 || lump->filelen < 0 || (unsigned)(lump->fileofs + lump->filelen) >(unsigned)filesize) {
+		if (lump->fileofs < 0 || lump->filelen < 0 || (long long)lump->fileofs + lump->filelen > filesize) {
 			Con_Printf("Invalid BSPX lump position, ofs: %d, len: %d, filelen: %d\n", lump->fileofs, lump->filelen, filesize);
 			return false;
 		}
@@ -1789,9 +1838,13 @@ bspx_header_t* Mod_LoadBSPX(int filesize, byte* mod_base)
 	}
 
 	xheader = (bspx_header_t*)(mod_base + xofs);
+	if (memcmp(xheader->id, "BSPX", sizeof(xheader->id))) {
+		return NULL;
+	}
 	xheader->numlumps = LittleLong(xheader->numlumps);
 
-	if (xheader->numlumps < 0 || xofs + sizeof(bspx_header_t) + xheader->numlumps * sizeof(bspx_lump_t) > filesize) {
+	// CM_BSPX_FindOffset leaves room for the header
+	if (xheader->numlumps < 0 || xheader->numlumps > (filesize - xofs - (int)sizeof(bspx_header_t)) / (int)sizeof(bspx_lump_t)) {
 		return NULL;
 	}
 
@@ -1860,8 +1913,7 @@ static bspx_lump_t* CM_LoadBSPX(vfsfile_t *vf, dheader_t *header, bspx_header_t 
 	}
 
 	read = VFS_READ(vf, xheader, sizeof(bspx_header_t), NULL);
-	if (read != sizeof(bspx_header_t))
-	{
+	if (read != sizeof(bspx_header_t) || memcmp(xheader->id, "BSPX", sizeof(xheader->id))) {
 		return NULL;
 	}
 

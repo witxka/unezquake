@@ -27,6 +27,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "gl_texture.h"
 #include "r_renderer.h"
 #include "r_trace.h"
+#include "vfs.h"
 
 static void R_LoadTextureData(gltexture_t* glt, int width, int height, byte *data, int mode, int bpp);
 
@@ -111,25 +112,15 @@ void R_ImagePreMultiplyAlpha(byte* image, int width, int height, qbool zero)
 	}
 }
 
-mpic_t* R_LoadPicImage(const char *filename, char *id, int matchwidth, int matchheight, int mode)
+static mpic_t* R_UploadPicImage(const char *id, byte *data, int real_width, int real_height, int mode)
 {
-	int width, height, i, real_width, real_height;
+	int width, height, i;
 	char identifier[MAX_QPATH] = "pic:";
-	byte *data, *src, *dest, *buf;
+	byte *src, *dest, *buf;
 	static mpic_t pic;
 
 	// this is 2D texture loading so it must not have MIP MAPS
 	mode &= ~TEX_MIPMAP;
-
-	R_TraceAPI("R_LoadPicImage(filename=%s, identifier=%s, matchwidth=%d, matchheight=%d, mode=%d)", filename, id, matchwidth, matchheight, mode);
-	if (Block24BitTextures) {
-		return NULL;
-	}
-
-	// Load the image data from file.
-	if (!(data = R_LoadImagePixels(filename, matchwidth, matchheight, 0, &real_width, &real_height))) {
-		return NULL;
-	}
 
 	pic.width = real_width;
 	pic.height = real_height;
@@ -151,7 +142,7 @@ mpic_t* R_LoadPicImage(const char *filename, char *id, int matchwidth, int match
 
 	R_TextureSizeRoundUp(pic.width, pic.height, &width, &height);
 
-	strlcpy(identifier + 4, id ? id : filename, sizeof(identifier) - 4);
+	strlcpy(identifier + 4, id, sizeof(identifier) - 4);
 
 	// Upload the texture to OpenGL.
 	if (width == pic.width && height == pic.height) {
@@ -187,9 +178,47 @@ mpic_t* R_LoadPicImage(const char *filename, char *id, int matchwidth, int match
 		Q_free(buf);
 	}
 
-	Q_free(data);	// Data was Q_malloc'ed by R_LoadImagePixels
+	Q_free(data);
 	return &pic;
 }
+
+mpic_t* R_LoadPicImage(const char *filename, char *id, int matchwidth, int matchheight, int mode)
+{
+	int width, height;
+	byte *data;
+
+	R_TraceAPI("R_LoadPicImage(filename=%s, identifier=%s, matchwidth=%d, matchheight=%d, mode=%d)", filename, id, matchwidth, matchheight, mode);
+	if (Block24BitTextures) {
+		return NULL;
+	}
+
+	data = R_LoadImagePixels(filename, matchwidth, matchheight, 0, &width, &height);
+	return data ? R_UploadPicImage(id ? id : filename, data, width, height, mode) : NULL;
+}
+
+#ifdef WITH_PNG
+mpic_t* R_LoadPicPNG(const char *filename, const char *id, int mode, png_textp *text, int *text_count)
+{
+	int width, height;
+	png_data *png;
+	mpic_t *pic;
+
+	if (Block24BitTextures) {
+		return NULL;
+	}
+
+	png = Image_LoadPNGData(NULL, filename, 0, 0, true, &width, &height);
+	if (!png) {
+		return NULL;
+	}
+
+	*text = png->textchunks;
+	*text_count = png->text_count;
+	pic = R_UploadPicImage(id, png->data, width, height, mode);
+	Q_free(png);
+	return pic;
+}
+#endif
 
 qbool R_LoadCharsetImage(char *filename, char *identifier, int flags, charset_t* pic)
 {
@@ -206,6 +235,14 @@ qbool R_LoadCharsetImage(char *filename, char *identifier, int flags, charset_t*
 
 	if (!(data = R_LoadImagePixels(filename, 0, 0, flags, &real_width, &real_height))) {
 		R_TraceAPI("Failed to load image pixels");
+		R_TraceLeaveRegion(true);
+		return false;
+	}
+
+	// The image is a grid of 16x16 characters, each at least a pixel wide and high
+	if (real_width < CHARSET_CHARS_PER_ROW || real_height < CHARSET_CHARS_PER_ROW) {
+		Com_Printf("Charset image %s is smaller than %dx%d pixels\n", filename, CHARSET_CHARS_PER_ROW, CHARSET_CHARS_PER_ROW);
+		Q_free(data);
 		R_TraceLeaveRegion(true);
 		return false;
 	}
@@ -266,85 +303,127 @@ typedef struct image_load_format_s {
 	int filter_mask;
 } image_load_format_t;
 
-byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
-{
-	char basename[MAX_QPATH], name[MAX_QPATH];
-	byte *c, *data = NULL;
-	vfsfile_t *f = NULL, *link_file;
-	image_load_format_t formats[] = {
-		{ "tga", Image_LoadTGA, 0 },
+static const image_load_format_t image_load_formats[] = {
+	{ "tga", Image_LoadTGA, 0 },
 #ifdef WITH_PNG
-		{ "png", Image_LoadPNG, 0 },
+	{ "png", Image_LoadPNG, 0 },
 #endif
 #ifdef WITH_JPEG
-		{ "jpg", Image_LoadJPEG, 0 },
+	{ "jpg", Image_LoadJPEG, 0 },
 #endif
-		{ "pcx", Image_LoadPCX_As32Bit, TEX_NO_PCX }
-	};
-	image_load_format_t* best = NULL;
-	int i;
+	{ "pcx", Image_LoadPCX_As32Bit, TEX_NO_PCX }
+};
 
-	COM_StripExtension(filename, basename, sizeof(basename));
-	for (c = (byte *)basename; *c; c++) {
+static void R_ImageBasename(const char *filename, char *basename, int size)
+{
+	char *c;
+
+	COM_StripExtension(filename, basename, size);
+	for (c = basename; *c; c++) {
 		if (*c == '*') {
 			*c = '#';
 		}
 	}
+}
+
+static byte *R_LoadLinkedImage(const char *basename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height, qbool *in_gamedir)
+{
+	char name[MAX_QPATH], link[128];
+	vfsfile_t *file;
+	byte *data;
+	const char *extension;
+	qbool has_target, local_link;
+	size_t i, length;
 
 	snprintf(name, sizeof(name), "%s.link", basename);
-	if ((link_file = FS_OpenVFS(name, "rb", FS_ANY))) {
-		char link[128] = { 0 };
-		int len;
-		VFS_GETS(link_file, link, sizeof(link));
-		VFS_CLOSE(link_file);
-
-		len = strlen(link);
-
-		// Strip endline.
-		while (len > 0 && (link[len - 1] == '\n' || link[len - 1] == '\r')) {
-			link[--len] = '\0';
-		}
-
-		for (i = 0; len >= 3 && i < sizeof(formats) / sizeof(formats[0]); ++i) {
-			if ((mode & formats[i].filter_mask) || strcasecmp(link + len - 3, formats[i].extension)) {
-				continue;
-			}
-
-			snprintf(name, sizeof(name), "textures/%s", link);
-			// The decoder owns its file handle, including on failure. Keep it
-			// separate from the normal image search so fallback cannot reuse it.
-			data = formats[i].function(NULL, name, matchwidth, matchheight, real_width, real_height);
-			if (data) {
-				return data;
-			}
-			break;
-		}
+	file = FS_OpenVFS(name, "rb", FS_GAME);
+	if (!file) {
+		return NULL;
+	}
+	local_link = in_gamedir && FS_FileInGameDir(name);
+	has_target = VFS_GETS(file, link, sizeof(link)) != NULL;
+	VFS_CLOSE(file);
+	if (!has_target) {
+		return NULL;
 	}
 
-	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+	// VFS_GETS consumes LF and leaves the CR from a CRLF line ending.
+	length = strlen(link);
+	if (length && link[length - 1] == '\r') {
+		link[length - 1] = '\0';
+	}
+	extension = COM_FileExtension(link);
+	for (i = 0; i < sizeof(image_load_formats) / sizeof(image_load_formats[0]); ++i) {
+		const image_load_format_t *format = &image_load_formats[i];
+
+		if ((mode & format->filter_mask) || strcasecmp(extension, format->extension)) {
+			continue;
+		}
+		if (snprintf(name, sizeof(name), "textures/%s", link) >= (int)sizeof(name)) {
+			return NULL;
+		}
+		file = FS_OpenVFS(name, "rb", FS_GAME);
+		// The decoder closes the target on success and on failure.
+		data = file ? format->function(file, name, matchwidth, matchheight, real_width, real_height) : NULL;
+		if (data && in_gamedir) {
+			// A mod's link is an explicit replacement, even if its target is shared.
+			*in_gamedir = local_link || FS_FileInGameDir(name);
+		}
+		return data;
+	}
+	return NULL;
+}
+
+// Share format and loose-file precedence with the mod-replacement check.
+static vfsfile_t *R_OpenImage(const char *basename, int mode, char *name, size_t name_size, const image_load_format_t **best)
+{
+	vfsfile_t *f = NULL;
+	size_t i;
+
+	*best = NULL;
+	for (i = 0; i < sizeof(image_load_formats) / sizeof(image_load_formats[0]); ++i) {
+		const image_load_format_t *format = &image_load_formats[i];
 		vfsfile_t *file = NULL;
 
-		if (mode & formats[i].filter_mask) {
+		if (mode & format->filter_mask) {
 			continue;
 		}
 
-		snprintf(name, sizeof(name), "%s.%s", basename, formats[i].extension);
-		if ((file = FS_OpenVFS(name, "rb", FS_ANY))) {
+		snprintf(name, name_size, "%s.%s", basename, format->extension);
+		if ((file = FS_OpenVFS(name, "rb", FS_GAME))) {
 			if (f == NULL || (f->copyprotected && !file->copyprotected)) {
 				if (f) {
 					VFS_CLOSE(f);
 				}
 				f = file;
-				best = &formats[i];
+				*best = format;
 			}
 			else {
 				VFS_CLOSE(file);
 			}
 		}
 	}
+	if (*best) {
+		snprintf(name, name_size, "%s.%s", basename, (*best)->extension);
+	}
+	return f;
+}
 
+byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, int mode, int *real_width, int *real_height)
+{
+	char basename[MAX_QPATH], name[MAX_QPATH];
+	byte *data;
+	vfsfile_t *f;
+	const image_load_format_t *best;
+
+	R_ImageBasename(filename, basename, sizeof(basename));
+	data = R_LoadLinkedImage(basename, matchwidth, matchheight, mode, real_width, real_height, NULL);
+	if (data) {
+		return data;
+	}
+
+	f = R_OpenImage(basename, mode, name, sizeof(name), &best);
 	if (best && f) {
-		snprintf(name, sizeof(name), "%s.%s", basename, best->extension);
 		if ((data = best->function(f, name, matchwidth, matchheight, real_width, real_height))) {
 			return data;
 		}
@@ -357,6 +436,31 @@ byte* R_LoadImagePixels(const char *filename, int matchwidth, int matchheight, i
 	}
 
 	return NULL;
+}
+
+// True when the image that R_LoadImagePixels would load for filename comes from the game directory.
+qbool R_ImageInGameDir(const char *filename)
+{
+	char basename[MAX_QPATH], name[MAX_QPATH];
+	const image_load_format_t *best;
+	vfsfile_t *file;
+	byte *data;
+	qbool in_gamedir = false;
+	int width, height;
+
+	R_ImageBasename(filename, basename, sizeof(basename));
+	// An unusable link falls back to the normal formats, just as the loader does.
+	data = R_LoadLinkedImage(basename, 0, 0, 0, &width, &height, &in_gamedir);
+	if (data) {
+		Q_free(data);
+		return in_gamedir;
+	}
+	file = R_OpenImage(basename, 0, name, sizeof(name), &best);
+	if (file) {
+		in_gamedir = FS_FileInGameDir(name);
+		VFS_CLOSE(file);
+	}
+	return in_gamedir;
 }
 
 texture_ref R_LoadTexturePixels(byte *data, const char *identifier, int width, int height, int mode)
@@ -581,16 +685,9 @@ static void R_Upload8(gltexture_t* glt, byte *data, int width, int height, int m
 		}
 	}
 	else {
-		if (image_size & 3) {
-			Sys_Error("GL_Upload8: image_size & 3");
-		}
-
 		// Convert the 8-bit colors to 24-bit.
-		for (i = 0; i < image_size; i += 4) {
+		for (i = 0; i < image_size; i++) {
 			trans[i] = table[data[i]];
-			trans[i + 1] = table[data[i + 1]];
-			trans[i + 2] = table[data[i + 2]];
-			trans[i + 3] = table[data[i + 3]];
 		}
 	}
 

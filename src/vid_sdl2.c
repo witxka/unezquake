@@ -23,6 +23,8 @@
 
 #include "quakedef.h"
 
+#include "csqc_client.h"
+
 #include <SDL.h>
 #include <SDL_syswm.h>
 
@@ -316,6 +318,13 @@ static qbool IN_OSMouseCursorRequired(void)
 	// Explicit check here for key_game... really setting all modes is equivalent to "in_grab_windowed_mouse 0"
 	qbool in_os_cursor_mode = (key_dest != key_game || cls.demoplayback) && (in_release_mouse_modes.integer & (1 << key_dest));
 
+	// The CSQC cursor (#343 setcursormode 1) is drawn by the engine, so keep the
+	// mouse grabbed; releasing it would also show the OS cursor.
+	// CSQC_Client_CSQCCursor already checks key_dest == key_game.
+	if (CSQC_Client_CSQCCursor()) {
+		return false;
+	}
+
 	// Windowed & (not-grabbing mouse | in OS cursor mode)
 	return (!IN_IsFullscreen() && (!in_grab_windowed_mouse.value || in_os_cursor_mode));
 }
@@ -323,6 +332,10 @@ static qbool IN_OSMouseCursorRequired(void)
 // True if we're in a mode where we need to keep track of mouse movement
 qbool IN_MouseTrackingRequired(void)
 {
+	// CSQC cursor: the pointer position must be tracked in the game frame too.
+	if (CSQC_Client_CSQCCursor()) {
+		return true;
+	}
 	return (key_dest == key_menu || key_dest == key_hudeditor || key_dest == key_demo_controls);
 }
 
@@ -1249,10 +1262,11 @@ static void HandleEvents(void)
 		case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEWHEEL:
 			HandleInputEvent(event);
 			break;
-		case SDL_DROPFILE:
+		case SDL_DROPFILE: {
 			CL_SessionDropFile(event.drop.file);
 			SDL_free(event.drop.file);
 			break;
+		}
 		}
 	}
 
@@ -2277,6 +2291,9 @@ static void VID_Startup(void)
 	R_ProgramCompileAll();
 
 	Cvar_ClearAllModifiedFlags(CVAR_RELOAD_GFX);
+
+	// Common tail of vid_restart and vid_reload.
+	CSQC_Client_RendererRestarted(R_RendererDescription());
 }
 
 void VID_ReloadCvarChanged(cvar_t* var)

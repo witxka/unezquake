@@ -27,6 +27,8 @@ and one exported function: Perform
 
 
 */
+// The QVM runs server mods only.
+#ifndef CLIENTONLY
 #ifdef USE_PR2
 #include "qwsvdef.h"
 #include "vm_local.h"
@@ -201,9 +203,6 @@ cvar_t	vm_rtChecks		= { "vm_rtChecks", "1"};
 
 int		vm_debugLevel;
 
-// used by SV_Error to get rid of running vm's before longjmp
-// static int forced_unload;
-
 struct vm_s	vmTable[ VM_COUNT ];
 void VM_VmInfo_f( void );
 void VM_VmProfile_f( void );
@@ -271,7 +270,8 @@ void *VM_ArgPtr( intptr_t intValue ) {
 	  return NULL;
 
 	if ( currentVM->entryPoint ) {
-		return (void *)(currentVM->dataBase + intValue);
+		// A native module passes real pointers and has no data segment.
+		return (void *)intValue;
 	}
 	else {
 		return (void *)(currentVM->dataBase + (intValue & currentVM->dataMask));
@@ -289,7 +289,8 @@ void *VM_ExplicitArgPtr( vm_t *vm, intptr_t intValue ) {
 
 	//
 	if ( vm->entryPoint ) {
-		return (void *)(vm->dataBase + intValue);
+		// A native module passes real pointers and has no data segment.
+		return (void *)intValue;
 	}
 	else {
 		return (void *)(vm->dataBase + (intValue & vm->dataMask));
@@ -402,7 +403,7 @@ ParseHex
 ===============
 */
 int	ParseHex( const char *text ) {
-	int		value;
+	unsigned int	value;
 	int		c;
 
 	value = 0;
@@ -421,7 +422,8 @@ int	ParseHex( const char *text ) {
 		}
 	}
 
-	return value;
+	// System call imports are negative, such as fffffef3
+	return (int)value;
 }
 
 /*
@@ -449,7 +451,7 @@ void VM_LoadSymbols( vm_t *vm ) {
 
 	//COM_StripExtension((char*)vm->name, name);
     snprintf( symbols, sizeof( symbols ), "%s.map", vm->name );
-	mapfile.v = FS_LoadTempFile( symbols, NULL );
+	mapfile.v = FS_LoadGameTempFile( symbols, NULL );
 	if ( !mapfile.c ) {
 		Con_DPrintf( "Couldn't load symbol file: %s\n", symbols );
 		return;
@@ -557,6 +559,11 @@ Dlls will call this directly
 ============
 */
 #if 1 // - disabled because now is different for each module
+// Reads more arguments than most calls pass (see above), which ASan reports
+// as a stack read out of bounds at the first syscall of a native module.
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((no_sanitize_address))
+#endif
 intptr_t QDECL VM_DllSyscall( intptr_t arg, ... ) {
 #if !idx386 || defined __clang__
   // rcg010206 - see commentary above
@@ -688,7 +695,7 @@ static vmHeader_t *VM_LoadQVM( vm_t *vm, qbool alloc ) {
 	// load the image
 	snprintf( filename, sizeof( filename ), "%s.qvm", vm->name );
 	Con_DPrintf( "Loading game code: %s (QVM)\n", filename );
-	header = ( vmHeader_t*)FS_LoadTempFile( filename, &length );
+	header = ( vmHeader_t*)FS_LoadGameTempFile( filename, &length );
 	if ( !header ) {
 		VM_Free( vm );
 		return NULL;
@@ -696,7 +703,7 @@ static vmHeader_t *VM_LoadQVM( vm_t *vm, qbool alloc ) {
 
 	crc32sum = CRC_Block( ( byte * ) header, length );
 	sprintf( num, "%i",  crc32sum );
-	Info_SetValueForStarKey( svs.info, "*progs", num, MAX_SERVERINFO_STRING );
+	Info_SetValueForStarKey( svs.info, "*progs", num, svs.info_size );
 
 	// will also swap header
 	errorMsg = VM_ValidateHeader( header, length );
@@ -1219,8 +1226,8 @@ qbool VM_LoadNative( vm_t * vm)
 	}
 	dllEntry( vm->dllSyscall );
 
-	Info_SetValueForStarKey( svs.info, "*qvm", DLEXT, MAX_SERVERINFO_STRING );
-	Info_SetValueForStarKey( svs.info, "*progs", DLEXT, MAX_SERVERINFO_STRING );
+	Info_SetValueForStarKey( svs.info, "*qvm", DLEXT, svs.info_size );
+	Info_SetValueForStarKey( svs.info, "*progs", DLEXT, svs.info_size );
 	vm->type = VMI_NATIVE;
 	Con_Printf( "Game code loaded: %s." DLEXT " (native)\n", vm->name );
 	Con_DPrintf( "Native game code path: %s\n", name );
@@ -1357,15 +1364,6 @@ void VM_Free( vm_t *vm ) {
 	if( !vm ) {
 		return;
 	}
-
-/*	if ( vm->callLevel ) {
-		if ( !forced_unload ) {
-			SV_Error( ERR_FATAL, "VM_Free(%s) on running vm", vm->name );
-			return;
-		} else {
-			Con_Printf( "forcefully unloading %s vm\n", vm->name );
-		}
-	}*/
 
 	if ( vm->destroy )
 		vm->destroy( vm );
@@ -1621,3 +1619,4 @@ void VM_LogSyscalls(int *args) {
 #endif
 }
 #endif				/* USE_PR2 */
+#endif // !CLIENTONLY

@@ -602,10 +602,10 @@ static qbool PScript_LoadSet(const char *name, qbool implicit, qbool warn)
 	else {
 		snprintf(path, sizeof(path), "particles/%s.cfg", set->name);
 	}
-	data = FS_LoadHeapFile(path, &size);
+	data = FS_LoadGameHeapFile(path, &size);
 	if (!data && strchr(set->name, '/')) {
 		snprintf(path, sizeof(path), "%s.cfg", set->name);
-		data = FS_LoadHeapFile(path, &size);
+		data = FS_LoadGameHeapFile(path, &size);
 	}
 
 	if (data) {
@@ -615,8 +615,11 @@ static qbool PScript_LoadSet(const char *name, qbool implicit, qbool warn)
 		return true;
 	}
 
-	// The importer reports a missing or unreadable file itself.
-	if (!implicit && (!strcmp(set->name, "effectinfo") || !strncmp(set->name, "effectinfo_", 11))) {
+	// The importer reports a missing or unreadable file itself. As in FTE, an
+	// effect name in the effectinfo namespace imports it too, which is how a
+	// server's particleeffectnum("effectinfo.txt") loads the mod's file; its
+	// effects stay in their own namespace either way.
+	if (!strcmp(set->name, "effectinfo") || !strncmp(set->name, "effectinfo_", 11)) {
 		set->found = PScript_ImportEffectInfo(set->name);
 		return set->found;
 	}

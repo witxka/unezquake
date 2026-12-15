@@ -13,6 +13,8 @@
  *  along with this program; if not, write to the Free Software
  *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
+// The QVM runs server mods only.
+#ifndef CLIENTONLY
 #ifdef USE_PR2
 #ifdef SERVERONLY
 #include "qwsvdef.h"
@@ -267,7 +269,6 @@ nextInstruction2:
                     //VM_LogSyscalls( (int *)&image[ programStack + 4 ] );
 					v0 = vm->systemCall( (intptr_t *)&image[ programStack + 4 ] );
 				}
-
 				// save return value
 				//opStack++;
 				ci = inst + *(int *)&image[ programStack ];
@@ -632,3 +633,4 @@ done:
 	return *opStack;
 }
 #endif				/* USE_PR2 */
+#endif // !CLIENTONLY

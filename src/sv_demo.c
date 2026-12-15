@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifndef CLIENTONLY
 #include "qwsvdef.h"
+#include <errno.h>
 #include <limits.h>
 #include <stddef.h>
 
@@ -44,7 +45,7 @@ cvar_t  sv_demoMaxDirSize   = {"sv_demoMaxDirSize", "102400"};
 cvar_t  sv_demoClearOld     = {"sv_demoClearOld",   "0"};
 cvar_t  sv_demoDir          = {"sv_demoDir",        "demos", 0, sv_demoDir_OnChange};
 cvar_t  sv_demoDirAlt       = {"sv_demoDirAlt",     "", 0, sv_demoDir_OnChange };
-cvar_t  sv_demofps          = {"sv_demofps",        "30"};
+cvar_t  sv_demofps          = {"sv_demofps",        "77"};
 cvar_t  sv_demoIdlefps      = {"sv_demoIdlefps",    "10"};
 cvar_t  sv_demoPings        = {"sv_demopings",      "3"};
 cvar_t  sv_demoMaxSize      = {"sv_demoMaxSize",    "20480"};
@@ -61,26 +62,101 @@ cvar_t	sv_ondemoremove		= {"sv_onDemoRemove",	"", CVAR_NOTFROMSERVER};
 cvar_t	sv_demoRegexp		= {"sv_demoRegexp",		"\\.mvd(\\.(gz|bz2|rar|zip))?$"};
 
 cvar_t	sv_silentrecord		= {"sv_silentrecord",   "0"};
+// opt-in: record the CSQC stream (svc 76/83, stats 32..255) into MVD/QTV. Off
+// by default because stock ezQuake/QTV cannot parse it.
+#ifdef SV_HAS_CSQC
+cvar_t	sv_mvd_csqc			= {"sv_mvd_csqc",		"0"};
+#endif
 
 cvar_t	extralogname		= {"extralogname",		"unset"}; // no sv_ prefix? WTF!
 
 mvddest_t			*singledest;
 
-// only one .. is allowed (security)
+static qbool SV_DemoDirUsesBasedir(const char *directory)
+{
+	return !strncmp(directory, "../", 3);
+}
+
+// The separators of the system the server runs on. Off Windows a backslash
+// is an ordinary character of a file name.
+#ifdef _WIN32
+#define SV_DEMO_PATH_SEPARATORS "/\\"
+#else
+#define SV_DEMO_PATH_SEPARATORS "/"
+#endif
+
+static qbool SV_DemoPathHasParent(const char *path, const char *separators)
+{
+	const char *component = path;
+	size_t length;
+
+	while (*component) {
+		length = strcspn(component, separators);
+		if (length == 2 && component[0] == '.' && component[1] == '.') {
+			return true;
+		}
+		component += length;
+		if (*component) {
+			++component;
+		}
+	}
+	return false;
+}
+
+static qbool SV_DemoPathIsRelative(const char *path)
+{
+	if (*path == '/' || *path == '\\' || strchr(path, ':')) {
+		return false;
+	}
+	return !SV_DemoPathHasParent(path, "/\\");
+}
+
+const char *SV_DemoPathRoot(const char **directory)
+{
+	// Interpret the legacy prefix as a root selector. Do not traverse from
+	// the game directory, which may itself be a symbolic link.
+	if (SV_DemoDirUsesBasedir(*directory)) {
+		*directory += 3;
+		return com_basedir;
+	}
+	return fs_gamedir;
+}
+
+char *SV_DemoDirPath(void)
+{
+	const char *directory = sv_demoDir.string;
+	const char *root = SV_DemoPathRoot(&directory);
+	return va("%s/%s", root, directory);
+}
+
+qbool SV_FormatDemoPath(char *path, size_t size, const char *directory, const char *filename)
+{
+	const char *root;
+
+	// A parent component in the name leaves the demo directory whichever
+	// root is in use. The other tests keep to the basedir root.
+	if (!filename || SV_DemoPathHasParent(filename, SV_DEMO_PATH_SEPARATORS)
+		|| FS_HasAmbiguousWindowsPath(filename)
+		|| (SV_DemoDirUsesBasedir(directory) && !SV_DemoPathIsRelative(filename))) {
+		return false;
+	}
+	root = SV_DemoPathRoot(&directory);
+	return FS_FormatOSPath(path, size, "%s/%s/%s", root, directory, filename);
+}
+
 static void sv_demoDir_OnChange(cvar_t *cvar, char *value, qbool *cancel)
 {
-	if (cvar == &sv_demoDir && !value[0]) {
-		*cancel = true;
-		return;
-	}
+	const char *relative = value;
+	qbool from_basedir = SV_DemoDirUsesBasedir(value);
 
-	if (value[0] == '.' && value[1] == '.') {
-		value += 2;
+	if (from_basedir) {
+		relative += 3;
 	}
-
-	if (strstr(value, "/..")) {
+	if ((cvar == &sv_demoDir && !*relative) || !SV_DemoPathIsRelative(relative)
+		|| (from_basedir && (!*relative || FS_HasAmbiguousWindowsPath(relative)
+			|| (relative[0] == '.' && (!relative[1] || relative[1] == '/' || relative[1] == '\\'))))) {
 		*cancel = true;
-		return;
+		Con_Printf("%s requires a relative demo directory.\n", cvar->name);
 	}
 }
 
@@ -138,15 +214,32 @@ mvddest_t *DestByName (char *name)
 	mvddest_t *d;
 
 	for (d = demo.dest; d; d = d->nextdest)
-		if (!strncmp(name, d->name, sizeof(d->name)-1))
+		if (d->name && !strcmp(name, d->name))
 			return d;
 
 	return NULL;
 }
 
-void DestClose (mvddest_t *d, qbool destroyfiles)
+static char *SV_RecordTxtPath(const char *mvd_path)
 {
-	char path[MAX_OSPATH];
+	return va("%.*s.txt", (int)strlen(mvd_path) - 4, mvd_path);
+}
+
+static void SV_WriteRecordTxt(const char *record_path)
+{
+	FILE *file = fopen(SV_RecordTxtPath(record_path), sv_demotxt.value == 2 ? "a+t" : "w+t");
+
+	if (file) {
+		if (sv_demotxt.value != 2) {
+			fputs(SV_PrintTeams(), file);
+		}
+		fclose(file);
+	}
+}
+
+qbool DestClose (mvddest_t *d, qbool destroyfiles)
+{
+	qbool success = true;
 
 	if (d->cache)
 		Q_free(d->cache);
@@ -157,18 +250,27 @@ void DestClose (mvddest_t *d, qbool destroyfiles)
 	if (d->qtvuserlist)
 		QTVsv_FreeUserList(d);
 
-	if (destroyfiles)
+	if (destroyfiles && d->record_path)
 	{
-		snprintf(path, MAX_OSPATH, "%s/%s/%s", fs_gamedir, d->path, d->name);
-		Sys_remove(path);
-		strlcpy(path + strlen(path) - 3, "txt", MAX_OSPATH - strlen(path) + 3);
-		Sys_remove(path);
+		if (Sys_remove(d->record_path) != 0) {
+			Con_Printf("Couldn't remove %s: %s\n", d->record_path, strerror(errno));
+			success = false;
+		}
+		else {
+			char *txt_path = SV_RecordTxtPath(d->record_path);
+			if (Sys_remove(txt_path) != 0 && errno != ENOENT) {
+				Con_Printf("Couldn't remove %s: %s\n", txt_path, strerror(errno));
+			}
+		}
 
 		// force cache rebuild.
 		FS_FlushFSHash();
 	}
 
+	Q_free(d->record_path);
+	Q_free(d->record_relpath);
 	Q_free(d);
+	return success;
 }
 
 //
@@ -199,6 +301,13 @@ void DestFlush (qbool complete)
 
 	for (d = demo.dest; d; d = d->nextdest)
 	{
+		// Check if demo total size is exceeded, stream dests are not limited.
+		qbool total_size_check = (
+			d->desttype != DEST_STREAM &&
+			(unsigned int)sv_demoMaxSize.value &&
+			d->totalsize > ((unsigned int)sv_demoMaxSize.value * 1024)
+		);
+
 		switch(d->desttype)
 		{
 		case DEST_FILE:
@@ -206,7 +315,7 @@ void DestFlush (qbool complete)
 			break;
 
 		case DEST_BUFFEREDFILE:
-			if (d->cacheused + DEMO_FLUSH_CACHE_IF_LESS_THAN_THIS > d->maxcachesize || complete)
+			if (d->cacheused + DEMO_FLUSH_CACHE_IF_LESS_THAN_THIS > d->maxcachesize || complete || total_size_check)
 			{
 				len = (int)fwrite(d->cache, 1, d->cacheused, d->file);
 				if (len != d->cacheused)
@@ -280,13 +389,11 @@ void DestFlush (qbool complete)
 			Sys_Error("DestFlush: encountered bad dest.");
 		}
 
-		if (d->desttype != DEST_STREAM) // no max size for stream
+		// Keep in mind that stream dests are not limited by this check.
+		if (total_size_check)
 		{
-			if ((unsigned int)sv_demoMaxSize.value && d->totalsize > ((unsigned int)sv_demoMaxSize.value * 1024))
-			{
-				Sys_Printf("DestFlush: sv_demoMaxSize = %db trigger for dest\n", (int)sv_demoMaxSize.value);
-				d->error = true;
-			}
+			Sys_Printf("DestFlush: sv_demoMaxSize = %dKiB trigger for dest\n", (int)sv_demoMaxSize.value);
+			d->error = true;
 		}
 
 		while (d->nextdest && d->nextdest->error)
@@ -299,10 +406,11 @@ void DestFlush (qbool complete)
 	}
 }
 
-// if param "mvdonly" == true then close only demos, not QTV's steams
+// With mvdonly, keep QTV streams open. Return the number closed, or -1 if a demo could not be removed.
 static int DestCloseAllFlush (qbool destroyfiles, qbool mvdonly)
 {
 	int numclosed = 0;
+	qbool remove_failed = false;
 	mvddest_t *d, **prev, *next;
 
 	DestFlush(true); //make sure it's all written.
@@ -315,19 +423,23 @@ static int DestCloseAllFlush (qbool destroyfiles, qbool mvdonly)
 
 		if (!mvdonly || d->desttype != DEST_STREAM)
 		{
-			desttype_t dt = d->desttype;
-			char dest_name[sizeof(d->name)];
-			char dest_path[sizeof(d->path)];
+			// DestClose frees the recording path before the finish script runs.
+			char *relpath = d->record_relpath ? Q_strdup(d->record_relpath) : NULL;
 
-			strlcpy(dest_name, d->name, sizeof(dest_name));
-			strlcpy(dest_path, d->path, sizeof(dest_path));
+			if (!destroyfiles && d->record_path && (int)sv_demotxt.value) {
+				SV_WriteRecordTxt(d->record_path);
+			}
 
 			*prev = d->nextdest;
-			DestClose(d, destroyfiles); // NOTE: this free dest struck, so we can't use 'd' below
+			if (!DestClose(d, destroyfiles)) {
+				remove_failed = true;
+			}
 			numclosed++;
 
-			if (dt != DEST_STREAM && dest_name[0]) // ignore stream or empty file name
-				Run_sv_demotxt_and_sv_onrecordfinish (dest_name, dest_path, destroyfiles);
+			if (relpath) {
+				SV_RunOnRecordFinish(relpath, destroyfiles);
+				Q_free(relpath);
+			}
 		}
 		else
 			prev = &d->nextdest;
@@ -335,7 +447,7 @@ static int DestCloseAllFlush (qbool destroyfiles, qbool mvdonly)
 		d = next;
 	}
 
-	return numclosed;
+	return remove_failed ? -1 : numclosed;
 }
 
 /* Apply live queue limits without disturbing other destinations or queued bytes. */
@@ -674,28 +786,27 @@ static qbool MVD_WriteMessage (sizebuf_t *msg, byte msec)
 	return (sv.mvdrecording ? true : false);
 }
 
-static void SV_MVDWritePausedTimeToStreams(demo_frame_t* frame)
+static void SV_MVDWritePausedTime(demo_frame_t *frame)
 {
-	// When writing out a paused frame, send a packet to let QTV keep delay in sync
-	if (frame->paused) {
-		mvddest_t* d;
-		sizebuf_t msg;
-		byte msg_buffer[128];
-		byte duration = frame->pause_duration;
+	mvddest_t *d;
+	sizebuf_t msg;
+	byte msg_buffer[17];
 
-		SZ_Init(&msg, msg_buffer, sizeof(msg_buffer));
-		MSG_WriteByte(&msg, 0);                                           //     0: duration == 0, for demos
-		MSG_WriteByte(&msg, dem_multiple);                                //     1: target of the packet
-		MSG_WriteLong(&msg, 0);                                           //  2- 5: 0 ... demo_multiple(0) => hidden packet
-		MSG_WriteLong(&msg, LittleLong(sizeof(short) + sizeof(byte)));    //  6-10: length = <short> + <byte>
-		MSG_WriteShort(&msg, LittleShort(mvdhidden_paused_duration));     // 11-12: tell QTV how much time has really passed
-		MSG_WriteByte(&msg, duration);                                    //    13: true ms value, as demo packets will have 0
+	if (!frame->paused) {
+		return;
+	}
 
-		for (d = demo.dest; d; d = d->nextdest) {
-			if (d->desttype == DEST_STREAM) {
-				DemoWriteDest(msg.data, msg.cursize, d);
-			}
-		}
+	SZ_Init(&msg, msg_buffer, sizeof(msg_buffer));
+	MSG_WriteByte(&msg, 0);
+	MSG_WriteByte(&msg, dem_multiple);
+	MSG_WriteLong(&msg, 0); // dem_multiple with no recipients is a hidden packet
+	MSG_WriteLong(&msg, sizeof_mvdhidden_block_header_t_range0 + sizeof(byte));
+	MSG_WriteLong(&msg, sizeof(byte));
+	MSG_WriteShort(&msg, mvdhidden_paused_duration);
+	MSG_WriteByte(&msg, frame->pause_duration);
+
+	for (d = demo.dest; d; d = d->nextdest) {
+		DemoWriteDest(msg.data, msg.cursize, d);
 	}
 }
 
@@ -737,7 +848,7 @@ static qbool SV_MVDWritePacketsEx (int num)
 		time1 = frame->time;
 		nextframe = frame;
 
-		SV_MVDWritePausedTimeToStreams(frame);
+		SV_MVDWritePausedTime(frame);
 
 		// find two frames
 		// one before the exact time (time - msec) and one after,
@@ -1010,15 +1121,14 @@ void SV_MVD_ConfigureMap(void)
 SV_InitRecord
 ====================
 */
-static mvddest_t *SV_InitRecordFile (char *name)
+static mvddest_t *SV_InitRecordFile (char *name, const char *filename)
 {
-	char *s;
+	char advertised_name[MAX_INFO_KEY];
 	mvddest_t *dst;
 	FILE *file;
 
-	char path[MAX_OSPATH];
-
 	Con_DPrintf("SV_InitRecordFile: Demo name: \"%s\"\n", name);
+	FS_CreatePath(name);
 	file = fopen (name, "wb");
 	if (!file)
 	{
@@ -1027,6 +1137,9 @@ static mvddest_t *SV_InitRecordFile (char *name)
 	}
 
 	dst = (mvddest_t*) Q_malloc (sizeof(mvddest_t));
+	dst->record_path = Q_strdup(name);
+	dst->record_relpath = Q_strdup_printf("%s/%s", sv_demoDir.string, filename);
+	dst->name = strrchr(dst->record_path, '/') + 1;
 
 	if (!(int)sv_demoUseCache.value)
 	{
@@ -1043,39 +1156,16 @@ static mvddest_t *SV_InitRecordFile (char *name)
 		dst->cache = (char *) Q_malloc (dst->cachesize);
 	}
 
-	s = name + strlen(name);
-	while (*s != '/') s--;
-	strlcpy(dst->name, s+1, sizeof(dst->name));
-	strlcpy(dst->path, sv_demoDir.string, sizeof(dst->path));
-
 	if ( !sv_silentrecord.value )
 		SV_BroadcastPrintf (PRINT_CHAT, "Server starts recording (%s):\n%s\n",
-		                    (dst->desttype == DEST_BUFFEREDFILE) ? "memory" : "disk", s+1);
-	Cvar_SetROM(&serverdemo, dst->name);
-
-	strlcpy(path, name, MAX_OSPATH);
-	strlcpy(path + strlen(path) - 3, "txt", MAX_OSPATH - strlen(path) + 3);
+		                    (dst->desttype == DEST_BUFFEREDFILE) ? "memory" : "disk", dst->name);
+	strlcpy(advertised_name, dst->name, sizeof(advertised_name));
+	Cvar_SetROM(&serverdemo, advertised_name);
 
 	if ((int)sv_demotxt.value)
-	{
-		FILE *f;
-		char *text;
-
-		if (sv_demotxt.value == 2)
-		{
-			if ((f = fopen (path, "a+t")))
-				fclose(f); // at least made empty file
-		}
-		else if ((f = fopen (path, "w+t")))
-		{
-			text = SV_PrintTeams();
-			fwrite(text, strlen(text), 1, f);
-			fflush(f);
-			fclose(f);
-		}
-	}
+		SV_WriteRecordTxt(dst->record_path);
 	else
-		Sys_remove(path);
+		Sys_remove(SV_RecordTxtPath(dst->record_path));
 
 	// force cache rebuild.
 	FS_FlushFSHash();
@@ -1090,7 +1180,7 @@ static void SV_AddLastDemo(void)
 
 	for (d = demo.dest; d; d = d->nextdest)
 	{
-		if (d->desttype != DEST_STREAM && d->name[0])
+		if (d->name)
 		{
 			name = d->name;
 			break; // we found file dest with non empty name, use it as last demo name
@@ -1107,6 +1197,33 @@ static void SV_AddLastDemo(void)
 		strlcpy(demo.lastdemosname[demo.lastdemospos], name, name_len);
 		Con_DPrintf("SV_MVDStop: Demo name for 'cmd dl .': \"%s\"\n", demo.lastdemosname[demo.lastdemospos]);
 	}
+}
+
+/*
+====================
+SV_MVD_FreeRecorderCSQC
+
+Frees the recorder's CSQC delta state (pendingcsqcbits) without touching
+demo.dest - used by SV_MVDStop when the recorder really goes away and by
+SV_MVD_Record before it partial-memsets the demo struct on a fresh start.
+====================
+*/
+static void SV_MVD_FreeRecorderCSQC (void)
+{
+#ifdef SV_HAS_CSQC
+	int i, j;
+	if (demo.recorder.pendingcsqcbits)
+	{
+		Q_free(demo.recorder.pendingcsqcbits);
+		demo.recorder.pendingcsqcbits = NULL;
+	}
+	demo.recorder.max_net_ents = 0;
+	demo.recorder.csqcactive = false;
+	// free the recorder's cached string stats (host copies)
+	for (i = 0; i < MAX_CLIENTS; i++)
+		for (j = 0; j < MAX_SV_STATS; j++)
+			Q_free(demo.statss[i][j]);
+#endif
 }
 
 /*
@@ -1131,7 +1248,7 @@ void SV_MVDStop (int reason, qbool mvdonly)
 	if (!sv.mvdrecording)
 	{
 		Con_Printf ("Not recording a demo.\n");
-		return;
+		goto out;
 	}
 
 	instop = true; // SET TO TRUE, DON'T FORGET SET TO FALSE ON RETURN
@@ -1142,12 +1259,11 @@ void SV_MVDStop (int reason, qbool mvdonly)
 			mvdonly = false; // if serious error, then close all dests including qtv streams
 
 		// stop and remove
-		DestCloseAllFlush(true, mvdonly);
+		numclosed = DestCloseAllFlush(true, mvdonly);
 
 		if (!demo.dest) {
 			sv.mvdrecording = false;
 			SV_MVD_ClearRD();
-			SV_ClearEntityHistory(&demo.recorder);
 		}
 
 		if (reason == 4)
@@ -1157,14 +1273,14 @@ void SV_MVDStop (int reason, qbool mvdonly)
 		else
 		{
 			if ( !sv_silentrecord.value )
-				SV_BroadcastPrintf (PRINT_CHAT, "Server recording canceled, demo removed\n");
+				SV_BroadcastPrintf (PRINT_CHAT, "Server recording canceled%s\n", numclosed > 0 ? ", demo removed" : "");
 		}
 
 		Cvar_SetROM(&serverdemo, "");
 
 		instop = false; // SET TO FALSE
 
-		return;
+		goto out;
 	}
 	
 	// write a disconnect message to the demo file
@@ -1187,7 +1303,6 @@ void SV_MVDStop (int reason, qbool mvdonly)
 	if (!demo.dest) {
 		sv.mvdrecording = false;
 		SV_MVD_ClearRD();
-		SV_ClearEntityHistory(&demo.recorder);
 	}
 
 	if (numclosed)
@@ -1204,6 +1319,26 @@ void SV_MVDStop (int reason, qbool mvdonly)
 	Cvar_SetROM(&serverdemo, "");
 
 	instop = false; // SET TO FALSE
+
+out:
+	// Free the recorder's CSQC delta state only when the recorder is really
+	// gone. A mvdonly stop (reason 0/2 via SV_MVDStop_f / SV_MVD_Cancel_f, and
+	// KTX's localcmd("stop")) keeps DEST_STREAM (QTV) destinations alive, so
+	// sv.mvdrecording stays true and the stream still needs csqcactive +
+	// pendingcsqcbits to keep emitting CSQC entities. Clearing them here left
+	// a live QTV stream without CSQC (entities fell back to packetentities and
+	// viewers kept stale state) with no way to re-arm, since
+	// SV_MVD_SendInitialGamestate is only called from SV_MVD_Record. On the
+	// next fresh record start the struct is memset anyway.
+	if (!sv.mvdrecording) {
+		SV_ClearEntityHistory(&demo.recorder);
+		SV_ClearServerinfoQueue(&demo.recorder.serverinfo_queue);
+		SV_MVD_FreeRecorderCSQC();
+	}
+#ifdef SV_HAS_BROADCAST
+	if (reason != 3)
+		SV_BroadcastPrintCache();
+#endif
 }
 
 /*
@@ -1370,10 +1505,19 @@ qbool SV_MVD_Record (mvddest_t *dest, qbool mapchange)
 		// this is either mapchange and we have QTV connected
 		// or we just use /record or whatever command first time and here no recording yet
 
+		// The recorder (demo.recorder, holding the CSQC delta bitset) lives
+		// before mem_set_point, so the partial memset below would overwrite
+		// demo.recorder.pendingcsqcbits without freeing it. The ordinary map
+		// path frees it earlier via SV_MVDStop_f, but the savegame `load` path
+		// calls SV_SpawnServer directly (sv_save.c) without it, so free here to
+		// avoid a leak per load (see sv_save.c).
+		SV_MVD_FreeRecorderCSQC();
+
     	// and here we memset() not whole demo_t struct, but part,
     	// so demo.dest and demo.pendingdest is not overwriten
 		SV_MVD_ClearRD();
 		SV_ClearEntityHistory(&demo.recorder);
+		SV_ClearServerinfoQueue(&demo.recorder.serverinfo_queue);
 		memset(&demo, 0, offsetof(demo_t, mem_set_point));
 		if (sv.demo_format == 1) {
 			demo.prevtime = sv.time;
@@ -1415,17 +1559,48 @@ qbool SV_MVD_Record (mvddest_t *dest, qbool mapchange)
 }
 
 /* Admit file recording before allocating its file/cache; own failed starts. */
-static void SV_MVD_StartFile(char *name)
+static void SV_MVD_StartFile(const char *filename)
 {
+	char name[MAX_OSPATH * 7];
 	mvddest_t *dest;
 
 	if (sv.demo_format < 0) {
 		Con_Printf("Cannot record: selected MVD format is unsupported.\n");
 		return;
 	}
-	dest = SV_InitRecordFile(name);
+	if (!SV_FormatDemoPath(name, sizeof(name), sv_demoDir.string, filename)) {
+		Con_Printf("Invalid or too long demo recording path\n");
+		return;
+	}
+	dest = SV_InitRecordFile(name, filename);
 	if (dest && !SV_MVD_Record(dest, false))
 		DestClose(dest, true);
+}
+
+// Writes as svc_serverinfo the pairs that the fullserverinfo string first left out.
+static void SV_MVDWriteServerinfoKeys(sizebuf_t *buf, char *first)
+{
+	char key[MAX_INFO_VALUE], value[MAX_INFO_VALUE];
+	const char *s;
+	int size;
+
+	for (s = svs.info; (s = Info_NextPair(s, key, value));) {
+		if (!strcmp(value, Info_ValueForKey(first, key))) {
+			continue;
+		}
+		size = 1 + (int)strlen(key) + 1 + (int)strlen(value) + 1;
+		if (buf->cursize && buf->cursize + size > MAX_MSGLEN / 2) {
+			SV_WriteRecordMVDMessage(buf);
+			SZ_Clear(buf);
+		}
+		MSG_WriteByte(buf, svc_serverinfo);
+		MSG_WriteString(buf, key);
+		MSG_WriteString(buf, value);
+	}
+	if (buf->cursize) {
+		SV_WriteRecordMVDMessage(buf);
+		SZ_Clear(buf);
+	}
 }
 
 void SV_MVD_SendInitialGamestate(mvddest_t* dest)
@@ -1434,13 +1609,15 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 	unsigned char buf_data[MAX_MSGLEN];
 	unsigned int n;
 	char* s, info[MAX_EXT_INFO_STRING];
+	char first[MAX_FULLSERVERINFO_STRING];
+	char epoch[21];
 
 	mvddest_t *d;
 	client_t* player;
 	edict_t* ent;
-	char* gamedir;
 	int i;
 	int sound_count = SV_SoundPrecacheCount(sv.sound_precache, MAX_SOUNDS);
+	int sound_cursor = 0, next_sound;
 
 	if (!demo.dest)
 		return;
@@ -1449,6 +1626,21 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 	demo.pingtime = demo.time = sv.time;
 	singledest = dest;
 
+#ifdef SV_HAS_CSQC
+	// A new dest joins mid-stream (QTV attach) or the map changed: the recorder
+	// shares its CSQC delta bitset across all dests, so re-arm the PRESENT
+	// entities for a full resend, otherwise the joining dest never receives the
+	// CSQC entities it missed (FTE parity, sv_mvd.c:1708). No-op unless the
+	// recorder was explicitly armed for CSQC (sv_mvd_csqc).
+	if (demo.recorder.csqcactive && demo.recorder.pendingcsqcbits)
+	{
+		int e;
+		for (e = 1; e < demo.recorder.max_net_ents; e++)
+			if (demo.recorder.pendingcsqcbits[e] & SENDFLAGS_PRESENT)
+				demo.recorder.pendingcsqcbits[e] |= SENDFLAGS_USABLE;
+	}
+#endif
+
 	/*-------------------------------------------------*/
 
 	// serverdata
@@ -1456,10 +1648,6 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 	SZ_Init(&buf, buf_data, sizeof(buf_data));
 
 	// send the serverdata
-
-	gamedir = Info_ValueForKey(svs.info, "*gamedir");
-	if (!gamedir[0])
-		gamedir = "qw";
 
 	MSG_WriteByte(&buf, svc_serverdata);
 
@@ -1492,6 +1680,21 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 #ifdef FTE_PEXT_COLOURMOD
 	demo.recorder.fteprotocolextensions |= FTE_PEXT_COLOURMOD;
 #endif
+#ifdef SV_HAS_CSQC
+	// Only arm the recorder for CSQC when explicitly opted in: by default the
+	// MVD/QTV stream must stay parseable by stock ezQuake/QTV.
+	if (SV_CSQCActive() && (int)sv_mvd_csqc.value)
+	{
+		demo.recorder.fteprotocolextensions |= FTE_PEXT_CSQC;
+		demo.recorder.csqcactive = true;
+		// lazily allocate the recorder's CSQC delta bitset
+		if (!demo.recorder.pendingcsqcbits && sv.max_edicts > 0)
+		{
+			demo.recorder.pendingcsqcbits = Q_calloc(sv.max_edicts, sizeof(uint64_t));
+			demo.recorder.max_net_ents = sv.max_edicts;
+		}
+	}
+#endif
 #ifdef FTE_PEXT2_VOICECHAT
 	demo.recorder.fteprotocolextensions2 |= FTE_PEXT2_VOICECHAT;
 #endif
@@ -1505,13 +1708,13 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 #endif
 
 #if defined(FTE_PEXT_TE_BULLET) && defined(FTE_PEXT2_REPLACEMENTDELTAS)
-	/* The map selects recording format independently of live client negotiation. */
+	/* Select both profile bits before writing either extension family. */
 	if (sv.demo_format == 1) {
-		demo.recorder.fteprotocolextensions2 |= FTE_PEXT2_REPLACEMENTDELTAS;
 		demo.recorder.fteprotocolextensions |= FTE_PEXT_TE_BULLET;
+		demo.recorder.fteprotocolextensions2 |= FTE_PEXT2_REPLACEMENTDELTAS;
 	} else {
-		demo.recorder.fteprotocolextensions2 &= ~FTE_PEXT2_REPLACEMENTDELTAS;
 		demo.recorder.fteprotocolextensions &= ~FTE_PEXT_TE_BULLET;
+		demo.recorder.fteprotocolextensions2 &= ~FTE_PEXT2_REPLACEMENTDELTAS;
 	}
 #elif defined(FTE_PEXT_TE_BULLET)
 	demo.recorder.fteprotocolextensions &= ~FTE_PEXT_TE_BULLET;
@@ -1546,7 +1749,7 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 
 	MSG_WriteLong (&buf, PROTOCOL_VERSION);
 	MSG_WriteLong (&buf, svs.spawncount);
-	MSG_WriteString (&buf, gamedir);
+	MSG_WriteString (&buf, SV_GetAdvertisedGamedir());
 
 
 	MSG_WriteFloat (&buf, sv.time);
@@ -1570,27 +1773,31 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 	MSG_WriteByte (&buf, svc_cdtrack);
 	MSG_WriteByte (&buf, 0); // none in demos
 
-	// send server info string
-	MSG_WriteByte (&buf, svc_stufftext);
-	MSG_WriteString (&buf, va("fullserverinfo \"%s\"\n", svs.info) );
+	//set start time
+	snprintf(epoch, sizeof(epoch), "%lu", (unsigned long)time(NULL));
+	Info_SetValueForKey (svs.info, "epoch", epoch, svs.info_size);
+
+	// send server info string, as much as older clients take and as fits in buf
+	SV_WriteFullServerinfo (&buf, first, sizeof(first), 0);
 
 	// flush packet
 	SV_WriteRecordMVDMessage (&buf);
 	SZ_Clear (&buf);
+	SV_MVDEmbedStartTimestamp();
+
+	// then the serverinfo keys the string left out
+	SV_MVDWriteServerinfoKeys (&buf, first);
 
 	// soundlist
-	n = 0;
 	do {
-		int next;
-
 		if (!MSG_WriteSoundListChunk(&buf, sv.sound_precache, sound_count,
-		                            n, MAX_MSGLEN / 2, &next)) {
+		                            sound_cursor, MAX_MSGLEN / 2, &next_sound)) {
 			SV_Error("Unable to write MVD soundlist chunk");
 		}
-		SV_WriteRecordMVDMessage(&buf);
-		SZ_Clear(&buf);
-		n = next;
-	} while (n);
+		SV_WriteRecordMVDMessage (&buf);
+		SZ_Clear (&buf);
+		sound_cursor = next_sound;
+	} while (sound_cursor);
 
 	// modellist
 	MSG_WriteByte (&buf, svc_modellist);
@@ -1641,6 +1848,10 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 				SZ_Clear (&buf);
 			}
 
+			if (i >= MAX_LEGACY_STATIC_ENTITIES && !SV_MVD_UsesRD()) {
+				// Older players stop with "Too many static entities".
+				break;
+			}
 			if (SV_MVD_UsesRD()) {
 				rd_entity_state_t rd;
 				SV_RD_FromLegacy(&rd, s);
@@ -1722,6 +1933,24 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 		          sv.signon_buffers[n],
 		          sv.signon_buffer_size[n]);
 	}
+
+#ifdef SV_HAS_CSQC
+	// the particle effect names, for a stream that takes the messages that use them
+	if (SV_WantsQCStats (&demo.recorder))
+	{
+		for (i = 1; i <= sv.particle_precache_count; i++)
+		{
+			if (buf.cursize > MAX_MSGLEN/2)
+			{
+				SV_WriteRecordMVDMessage (&buf);
+				SZ_Clear (&buf);
+			}
+			MSG_WriteByte (&buf, svc_fte_precache);
+			MSG_WriteShort (&buf, i | FTEPC_PARTICLE);
+			MSG_WriteString (&buf, sv.particle_precache[i]);
+		}
+	}
+#endif
 
 	if (buf.cursize > MAX_MSGLEN/2)
 	{
@@ -1864,8 +2093,13 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 	// send stats
 	for (i = 0; i < MAX_CLIENTS; i++)
 	{
-		int		stats[MAX_CL_STATS];
+		int		statsi[MAX_SV_STATS];
 		int		j;
+		int		n;
+#ifdef SV_HAS_CSQC
+		float	statsf[MAX_SV_STATS];
+		const char *statss[MAX_SV_STATS];
+#endif
 
 		player = svs.clients + i;
 		ent = player->edict;
@@ -1876,39 +2110,87 @@ void SV_MVD_SendInitialGamestate(mvddest_t* dest)
 		if (player->spectator)
 			continue;
 
-		memset(stats, 0, sizeof(stats));
+		memset(statsi, 0, sizeof(statsi));
+#ifdef SV_HAS_CSQC
+		memset(statsf, 0, sizeof(statsf));
+		memset(statss, 0, sizeof(statss));
+#endif
 
-		stats[STAT_HEALTH]       = ent->v->health;
-		stats[STAT_WEAPON]       = SV_ModelIndex(PR_GetEntityString(ent->v->weaponmodel));
-		stats[STAT_AMMO]         = ent->v->currentammo;
-		stats[STAT_ARMOR]        = ent->v->armorvalue;
-		stats[STAT_SHELLS]       = ent->v->ammo_shells;
-		stats[STAT_NAILS]        = ent->v->ammo_nails;
-		stats[STAT_ROCKETS]      = ent->v->ammo_rockets;
-		stats[STAT_CELLS]        = ent->v->ammo_cells;
-		stats[STAT_ACTIVEWEAPON] = ent->v->weapon;
+		statsi[STAT_HEALTH]       = ent->v->health;
+		statsi[STAT_WEAPON]       = SV_ModelIndex(PR_GetEntityString(ent->v->weaponmodel));
+		statsi[STAT_AMMO]         = ent->v->currentammo;
+		statsi[STAT_ARMOR]        = ent->v->armorvalue;
+		statsi[STAT_SHELLS]       = ent->v->ammo_shells;
+		statsi[STAT_NAILS]        = ent->v->ammo_nails;
+		statsi[STAT_ROCKETS]      = ent->v->ammo_rockets;
+		statsi[STAT_CELLS]        = ent->v->ammo_cells;
+		statsi[STAT_ACTIVEWEAPON] = ent->v->weapon;
 
 		/* RD carries corpse/gib viewheight explicitly instead of legacy flags. */
 		if (ent->v->health > 0 || SV_MVD_UsesRD()) {
-			stats[STAT_VIEWHEIGHT] = ent->v->view_ofs[2];
+			statsi[STAT_VIEWHEIGHT] = ent->v->view_ofs[2];
 		}
 
-		// stuff the sigil bits into the high bits of items for sbar
-		stats[STAT_ITEMS] = (int) ent->v->items | ((int) PR_GLOBAL(serverflags) << 28);
+		statsi[STAT_ITEMS] = SV_ItemsStat(ent);
 
-		for (j = 0; j < MAX_CL_STATS; j++)
+#ifdef SV_HAS_CSQC
+		// clientstat/pointerstat registered stats (32..255) for the recorder.
+		if (SV_WantsQCStats (&demo.recorder))
+			SV_UpdateQCStats (ent, statsi, statsf, statss);
+#endif
+
+		// legacy 32 stats unless the recorder is explicitly CSQC
+#ifdef SV_HAS_CSQC
+		n = SV_WantsQCStats (&demo.recorder) ? MAX_SV_STATS : MAX_WIRE_STATS;
+#else
+		n = MAX_WIRE_STATS;
+#endif
+
+		for (j = 0; j < n; j++)
 		{
-			if (stats[j] >= 0 && stats[j] <= 255)
+#ifdef SV_HAS_CSQC
+			// float/string stats use their own wire opcodes
+			if (SV_QCStatKind(j) == QCSTAT_KIND_FLOAT)
+			{
+				if (statsf[j] && statsf[j] != (float)(int)statsf[j])
+				{
+					MSG_WriteByte(&buf, svc_fte_updatestatfloat);
+					MSG_WriteByte(&buf, j);
+					MSG_WriteFloat(&buf, statsf[j]);
+				}
+				else if ((int)statsf[j] >= 0 && (int)statsf[j] <= 255)
+				{
+					MSG_WriteByte(&buf, svc_updatestat);
+					MSG_WriteByte(&buf, j);
+					MSG_WriteByte(&buf, (int)statsf[j]);
+				}
+				else
+				{
+					MSG_WriteByte(&buf, svc_updatestatlong);
+					MSG_WriteByte(&buf, j);
+					MSG_WriteLong(&buf, (int)statsf[j]);
+				}
+				continue;
+			}
+			if (SV_QCStatKind(j) == QCSTAT_KIND_STRING)
+			{
+				MSG_WriteByte(&buf, svc_fte_updatestatstring);
+				MSG_WriteByte(&buf, j);
+				MSG_WriteString(&buf, (char *)(statss[j] ? statss[j] : ""));
+				continue;
+			}
+#endif
+			if (statsi[j] >= 0 && statsi[j] <= 255)
 			{
 				MSG_WriteByte(&buf, svc_updatestat);
 				MSG_WriteByte(&buf, j);
-				MSG_WriteByte(&buf, stats[j]);
+				MSG_WriteByte(&buf, statsi[j]);
 			}
 			else
 			{
 				MSG_WriteByte(&buf, svc_updatestatlong);
 				MSG_WriteByte(&buf, j);
-				MSG_WriteLong(&buf, stats[j]);
+				MSG_WriteLong(&buf, statsi[j]);
 			}
 		}
 
@@ -1962,12 +2244,9 @@ record <demoname>
 */
 void SV_MVD_Record_f (void)
 {
-	int c;
-	char name[MAX_OSPATH+MAX_DEMO_NAME];
 	char newname[MAX_DEMO_NAME];
 
-	c = Cmd_Argc();
-	if (c != 2)
+	if (Cmd_Argc() != 2)
 	{
 		Con_Printf ("record <demoname>\n");
 		return;
@@ -1986,18 +2265,13 @@ void SV_MVD_Record_f (void)
 	strlcpy(newname, va("%s%s%s", sv_demoPrefix.string, SV_CleanName((unsigned char*)Cmd_Argv(1)),
 						sv_demoSuffix.string), sizeof(newname) - 4);
 
-	Sys_mkdir(va("%s/%s", fs_gamedir, sv_demoDir.string));
-
-	snprintf (name, sizeof(name), "%s/%s/%s", fs_gamedir, sv_demoDir.string, newname);
-
-	if ((c = strlen(name)) > 3)
-		if (strcmp(name + c - 4, ".mvd"))
-			strlcat(name, ".mvd", sizeof(name));
+	if (strcmp(COM_FileExtension(newname), "mvd"))
+		strlcat(newname, ".mvd", sizeof(newname));
 
 	//
 	// open the demo file and start recording
 	//
-	SV_MVD_StartFile(name);
+	SV_MVD_StartFile(newname);
 }
 
 /*
@@ -2072,12 +2346,11 @@ void SV_MVDEasyRecord_f (void)
 	strlcpy(name, va("%s%s%s", sv_demoPrefix.string,
 			 SV_CleanName((unsigned char*)name), sv_demoSuffix.string), MAX_DEMO_NAME);
 	strlcpy(name2, name, sizeof(name2));
-	Sys_mkdir(va("%s/%s", fs_gamedir, sv_demoDir.string));
 
 	// FIXME: very SLOW
 	if (!(name3 = quote(name2)))
 		return;
-	dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string),
+	dir = Sys_listdir(SV_DemoDirPath(),
 					  va("^%s%s", name3, sv_demoRegexp.string), SORT_NO);
 	Q_free(name3);
 	for (i = 1; dir.numfiles; )
@@ -2085,13 +2358,13 @@ void SV_MVDEasyRecord_f (void)
 		snprintf(name2, sizeof(name2), "%s_%02i", name, i++);
 		if (!(name3 = quote(name2)))
 			return;
-		dir = Sys_listdir(va("%s/%s", fs_gamedir, sv_demoDir.string),
+		dir = Sys_listdir(SV_DemoDirPath(),
 						  va("^%s%s", name3, sv_demoRegexp.string), SORT_NO);
 		Q_free(name3);
 	}
 
 	strlcpy(name4, name2, sizeof(name4));
-	snprintf(name2, sizeof(name2), "%s", va("%s/%s/%s.mvd", fs_gamedir, sv_demoDir.string, name2));
+	strlcat(name2, ".mvd", sizeof(name2));
 	snprintf(name4, sizeof(name4), "%s", va("%s/%s.xml", sv_demoDir.string, name4));
 	Cvar_Set(&extralogname, name4);
 
@@ -2126,6 +2399,9 @@ static void MVD_Init (void)
 	Cvar_Register (&sv_demoExtraNames);
 	Cvar_Register (&sv_demoRegexp);
 	Cvar_Register (&sv_silentrecord);
+#ifdef SV_HAS_CSQC
+	Cvar_Register (&sv_mvd_csqc);
+#endif
 
 	Cvar_Register (&extralogname);
 
@@ -2230,20 +2506,42 @@ void SV_MVDInit(void)
 	SV_QTV_Init();
 }
 
-const char* SV_MVDDemoName(void)
+static const mvddest_t *SV_MVDActiveFile(void)
 {
-	mvddest_t* d;
+	const mvddest_t *d;
 
 	for (d = demo.dest; d; d = d->nextdest) {
-		if (d->desttype == DEST_STREAM) {
-			continue; // streams are not saved on to HDD, so ignore it...
-		}
-		if (d->name[0]) {
-			return d->name;
+		if (d->record_path) {
+			return d;
 		}
 	}
 
 	return NULL;
+}
+
+const char* SV_MVDDemoName(void)
+{
+	const mvddest_t *d = SV_MVDActiveFile();
+
+	return d ? d->name : NULL;
+}
+
+qbool SV_FormatActiveDemoTxtPath(char *path, size_t size)
+{
+	const mvddest_t *d = SV_MVDActiveFile();
+	const char *relative;
+
+	if (!d)
+		return false;
+
+	// The recorder already resolved this prefix against basedir.
+	relative = d->record_relpath;
+	if (SV_DemoDirUsesBasedir(relative))
+		relative += 3;
+	if (FS_UnsafeFilename(relative) || FS_HasAmbiguousWindowsPath(relative))
+		return false;
+
+	return strlcpy(path, SV_RecordTxtPath(d->record_path), size) < size;
 }
 
 #endif // !CLIENTONLY

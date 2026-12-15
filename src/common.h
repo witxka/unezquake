@@ -37,6 +37,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cvar.h"
 #include "cmd.h"
 #include "net.h"
+
+// Opt in to qwprot's scale fields for both legacy and replacement deltas.
+#ifndef FTE_PEXT_SCALE
+#define FTE_PEXT_SCALE 0x00000002
+#endif
 #include "protocol.h"
 #include "cmodel.h"
 #include "cmdline_params.h"
@@ -74,7 +79,8 @@ typedef enum
 #define MAX_EDICTS_SAFE         512     // lower limit, to make sure no client limits exceeded
 #define MAX_LIGHTSTYLES         64
 #define MAX_MODELS              4096    // can't encode more than this, see SV_WriteDelta
-#define MAX_STATIC_ENTITIES     2048
+#define MAX_STATIC_ENTITIES     4096    // common limit in other engines
+#define MAX_LEGACY_STATIC_ENTITIES 2048 // clients without replacement deltas stop here
 #define MAX_VWEP_MODELS         32	    // could be increased to 256
 #define MAX_SOUNDS_LEGACY       256     // byte sound indices, including reserved slot 0
 #define MAX_SOUNDS              4096    // SOUNDDBL sound indices, including reserved slot 0
@@ -159,8 +165,15 @@ typedef enum
 
 #define	MAX_INFO_KEY 64
 //#define	MAX_INFO_STRING	1024
-#define	MAX_SERVERINFO_STRING 1024
 #define	MAX_LOCALINFO_STRING 32768
+// Size of the key and value buffers of Info_ValueForKey and Info_RemoveKey.
+#define	MAX_INFO_VALUE 512
+// Older clients keep the fullserverinfo string in a buffer of this size.
+#define	MAX_FULLSERVERINFO_STRING 512
+// Smallest and default size of a serverinfo buffer; the smallest holds a whole
+// fullserverinfo string.
+#define	MIN_SERVERINFO_BYTELIMIT MAX_FULLSERVERINFO_STRING
+#define	SERVERINFO_BYTELIMIT "8192"
 
 #define	MAX_KEY_STRING      (MAX_INFO_KEY)     // mvdsv compatibility
 #define	MAX_EXT_INFO_STRING (MAX_INFO_STRING)  // mvdsv compatibility
@@ -204,6 +217,8 @@ int COM_GetFloatTokens(const char *s, float *fl_array, int fl_array_size);
 
 void COM_Init (void);
 
+qbool COM_IsAbsolutePath(const char *path);
+qbool COM_IsExplicitOSPath(const char *path);
 const char *COM_SkipPath (const char *pathname);
 char *COM_SkipPathWritable (char *pathname);
 char *COM_FitPath(char *dest, int destination_size, char *src, int size_to_fit);
@@ -239,28 +254,29 @@ struct cache_user_s;
 extern char	com_gamedir[MAX_OSPATH];
 extern char	com_basedir[MAX_OSPATH];
 extern char	com_gamedirfile[MAX_QPATH];
+#ifndef SERVERONLY
 extern char com_homedir[MAX_PATH];
-
-extern qbool file_from_gamedir;	// set if file came from a gamedir (and gamedir wasn't id1/qw)
+#endif
 
 void FS_InitFilesystem (void);
 void FS_Shutdown(void);
-void FS_SetGamedir (char *dir, qbool force);
+qbool FS_SetGamedir (char *dir, qbool force);
 int FS_FOpenFile (const char *filename, FILE **file);
 int FS_FOpenPathFile (const char *filename, FILE **file);
-byte *FS_LoadTempFile (char *path, int *len);
-byte *FS_LoadHunkFile (char *path, int *len);
-byte *FS_LoadHeapFile (const char *path, int *len);
-qbool FS_WriteFile(const char *filename, const void *data, int len); //The filename will be prefixed by com_basedir
+byte *FS_LoadGameHeapFile(const char *path, int *len);
+byte *FS_LoadGameConfig(const char *path, const char **search_path);
+byte *FS_LoadGameHunkFile(const char *path, int *len);
+byte *FS_LoadGameTempFile(const char *path, int *len);
+byte *FS_LoadOSPathHeapFile(const char *path, int *len);
+byte *FS_LoadOSPathTempFile(char *path, int *len);
+qbool FS_WriteFile(const char *filename, const void *data, int len); // Write a loose file through FS_GAME_OS.
 qbool FS_WriteFile_2(const char *filename, const void *data, int len); //The filename used as is
 void FS_CreatePath (char *path);
 int FS_FCreateFile (char *filename, FILE **file, char *path, char *mode);
 char *FS_LegacyDir (char *media_dir);
 
-int FS_FileLength (FILE *f);
+long FS_FileLength (FILE *f);
 int FS_FileOpenRead (char *path, FILE **hndl);
-
-char * FS_Locate_GetPath (const char *file);
 
 //============================================================
 // Alternative variant manipulation with info strings
@@ -316,6 +332,23 @@ void Info_RemovePrefixedKeys (char *start, char prefix);
 void Info_SetValueForKey (char *s, char *key, char *value, int maxsize);
 void Info_SetValueForStarKey (char *s, char *key, char *value, int maxsize);
 void Info_Print (char *s);
+
+// Reads the next pair of s into key and value, MAX_INFO_VALUE bytes each, and returns the
+// position after it, or NULL at the end. Skips pairs the other Info_ functions cannot read.
+const char *Info_NextPair(const char *s, char *key, char *value);
+
+// Copies whole pairs of info into out. The keys of priority go first: a comma-separated
+// list, or NULL, in which "*" stands for the star keys it does not name. The other pairs
+// follow in their order. Returns the number of pairs that did not fit.
+int Info_PackString(const char *info, char *out, int outsize, const char *priority);
+
+// Keys a cut serverinfo string keeps first: what a client reads while it loads the map,
+// the match state, what a server browser shows, what limits the client, then the star keys.
+#define SERVERINFO_PRIORITY "*z_ext,*csprogs,*csprogssize,*csprogsname,deathmatch,status,hostname,map,timelimit,fraglimit,maxclients,maxspectators,maxfps,fpd,teamplay,*admin,*gamedir,*version,*"
+
+// Resizes the serverinfo buffer *info of *size bytes to the size in value; prints why,
+// for the cvar name, and returns false for an invalid size, a failed allocation or a message trigger.
+qbool Info_ResizeServerinfo(char **info, int *size, const char *name, const char *value);
 
 // Same as Info_SetValueForStarKey() but allow do not check for key and value length is less than MAX_INFO_KEY.
 // Please do NOT use it unless you sure.
@@ -390,13 +423,17 @@ void MSG_WriteShort (sizebuf_t *sb, int c);
 void MSG_WriteLong (sizebuf_t *sb, int c);
 void MSG_WriteFloat (sizebuf_t *sb, float f);
 void MSG_WriteString (sizebuf_t *sb, const char *s);
+#ifndef SERVERONLY
 void MSG_WriteUnterminatedString (sizebuf_t *sb, char *s);
+#endif
 void MSG_WriteCoord (sizebuf_t *sb, float f);
 void MSG_WriteLongCoord (sizebuf_t *sb, float f);
 void MSG_WriteAngle (sizebuf_t *sb, float f);
 void MSG_WriteAngle16 (sizebuf_t *sb, float f);
-int MSG_WriteDeltaUsercmd (sizebuf_t *sb, struct usercmd_s *from, struct usercmd_s *cmd, unsigned int mvdsv_extensions);
+int MSG_WriteDeltaUsercmd (sizebuf_t *sb, const struct usercmd_s *from, const struct usercmd_s *cmd, unsigned int mvdsv_extensions);
+#ifndef SERVERONLY
 void MSG_WriteDeltaEntity  (entity_state_t *from, entity_state_t *to, sizebuf_t *msg, qbool force, unsigned int fte_extensions, unsigned int mvdsv_extensions);
+#endif
 
 extern	int	msg_readcount;
 extern	qbool	msg_badread; // set if a read goes beyond end of message
@@ -412,10 +449,12 @@ char *MSG_ReadString (void);
 char *MSG_ReadStringLine (void);
 
 float MSG_ReadCoord (void);
+#ifndef SERVERONLY
 float MSG_ReadFloatCoord (void);
+#endif
 float MSG_ReadAngle (void);
 float MSG_ReadAngle16 (void);
-void MSG_ReadDeltaUsercmd (struct usercmd_s *from, struct usercmd_s *cmd, int protoversion);
+void MSG_ReadDeltaUsercmd (const struct usercmd_s *from, struct usercmd_s *cmd, int protoversion);
 
 void MSG_ReadData (void *data, int len);
 void MSG_ReadSkip(int bytes);
@@ -432,7 +471,9 @@ void MSG_RD_InitState(rd_entity_state_t *state);
 rd_delta_t MSG_RD_SelectDelta(const rd_entity_state_t *from, const rd_entity_state_t *to, qbool remote);
 /* Ordinary RD references; read failure sets msg_badread and returns -1. */
 qbool MSG_RD_WriteEntityRef(sizebuf_t *msg, unsigned int number);
+#ifndef SERVERONLY
 int MSG_RD_ReadEntityRef(void);
+#endif
 /* Atomic RD update/removal index; independent of runtime entity capacity. */
 qbool MSG_RD_WriteEntityIndex(sizebuf_t *msg, unsigned int number, qbool remove);
 qbool MSG_RD_WriteEntity(sizebuf_t *msg, const rd_entity_state_t *state, rd_delta_t delta, qbool floatcoords);
@@ -480,6 +521,7 @@ void SV_Error (char *error, ...);
 
 void COM_ParseIPCData(const char *buf, unsigned int bufsize);
 
+qbool COM_FormatPlayDemoCommand(char *command, size_t size, const char *path);
 qbool COM_CheckArgsForPlayableFiles(char *commandbuf_out, unsigned int commandbuf_size);
 
 int Com_TranslateMapChecksum (const char *mapname, int checksum);

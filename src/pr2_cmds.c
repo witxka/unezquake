@@ -23,20 +23,20 @@
 #ifndef CLIENTONLY
 #ifdef USE_PR2
 
+#include <stddef.h>
+
 #include "qwsvdef.h"
 #include "vm.h"
 #include "vm_local.h"
 
 #define SETUSERINFO_STAR          (1<<0) // allow set star keys
 
-#ifdef SERVERONLY
-#define Cbuf_AddTextEx(x, y) Cbuf_AddText(y)
-#define Cbuf_ExecuteEx(x) Cbuf_Execute()
-#endif
-
 const char *pr2_ent_data_ptr;
 vm_t *sv_vm = NULL;
 extern gameData_t gamedata;
+#ifdef SV_HAS_CSQC
+extern sizebuf_t csqcmsgbuffer;
+#endif
 
 static int PASSFLOAT(float f)
 {
@@ -55,6 +55,15 @@ static float GETFLOAT(int i)
 #endif
 
 typedef intptr_t (*ext_syscall_t)(intptr_t *arg);
+#ifdef SV_HAS_CSQC
+static intptr_t EXT_SetSendNeeded(intptr_t *args);
+static intptr_t EXT_SetSendNeeded64(intptr_t *args);
+static intptr_t EXT_clientstat(intptr_t *args);
+static intptr_t EXT_pointerstat(intptr_t *args);
+static intptr_t EXT_globalstat(intptr_t *args);
+static intptr_t EXT_QCRequestArg(intptr_t *args);
+#endif
+static intptr_t EXT_SkipEntityPhysics(intptr_t *args);
 static intptr_t EXT_MapExtFieldPtr(intptr_t *args);
 static intptr_t EXT_SetExtFieldPtr(intptr_t *args);
 static intptr_t EXT_GetExtFieldPtr(intptr_t *args);
@@ -69,6 +78,15 @@ struct
 	{"SetExtFieldPtr",	EXT_SetExtFieldPtr},
 	{"GetExtFieldPtr",	EXT_GetExtFieldPtr},
 	{"railtrail",		EXT_RailTrail},
+#ifdef SV_HAS_CSQC
+	{"setsendneeded",		EXT_SetSendNeeded},
+	{"setsendneeded64",		EXT_SetSendNeeded64},
+	{"clientstat",			EXT_clientstat},
+	{"pointerstat",			EXT_pointerstat},
+	{"globalstat",			EXT_globalstat},
+	{"qcrequestarg",		EXT_QCRequestArg},
+#endif
+	{"SkipEntityPhysics",	EXT_SkipEntityPhysics},
 };
 ext_syscall_t ext_syscall_tbl[256];
 
@@ -1110,14 +1128,11 @@ intptr_t PF2_Find(int e, int fofs, char *str)
 		if (ed->e.free)
 			continue;
 
-		if (!*(intptr_t *)((byte *)ed->v + fofs))
-			continue;
-
-		// String fields hold pointers in native mods but 32-bit offsets in QVMs
+		// Native fields store pointer-sized references. A QVM stores 32-bit offsets.
 		if (sv_vm->type == VMI_NATIVE)
-			t = VM_ArgPtr(*(intptr_t *)((char *)ed->v + fofs));
+			t = VM_ArgPtr(*(intptr_t *)((byte *)ed->v + fofs));
 		else
-			t = VM_ArgPtr(*(string_t *)((char *)ed->v + fofs));
+			t = VM_ArgPtr(*(string_t *)((byte *)ed->v + fofs));
 
 		if (!t)
 			continue;
@@ -1160,6 +1175,7 @@ MESSAGE WRITING
 #define	MSG_ALL			2		// reliable to all
 #define	MSG_INIT		3		// write to the init string
 #define	MSG_MULTICAST	4		// for multicast()
+// MSG_CSQC (5) is defined once in server.h, not duplicated here.
 
 
 sizebuf_t *WriteDest2(int dest)
@@ -1196,6 +1212,15 @@ sizebuf_t *WriteDest2(int dest)
 	case MSG_MULTICAST:
 		return &sv.multicast;
 
+#ifdef SV_HAS_CSQC
+	case MSG_CSQC:
+		// Only valid inside a GAME_EDICT_CSQCSEND call; the buffer is
+		// armed per-client inside SV_EmitCSQCUpdate (sv_ents.c).
+		if (!csqcmsgbuffer.maxsize || !csqcmsgbuffer.data)
+			PR2_RunError("PF_Write_*: MSG_CSQC outside of SendEntity method");
+		return &csqcmsgbuffer;
+#endif
+
 	default:
 		PR2_RunError ("WriteDest: bad destination");
 		break;
@@ -1216,8 +1241,48 @@ static client_t *Write_GetClient(void)
 	return &svs.clients[entnum - 1];
 }
 
+#ifdef SV_HAS_CSQC
+/*
+====================
+PF2_WriteCheckCSQC
+
+Classify the first byte written into a fresh multicast buffer: svc 83 starts a
+CSQC packet (PF2_multicast then routes it through SV_CSQCMulticast so only CSQC
+clients receive it), any other value a normal one. Only the first byte is
+inspected, so a payload byte equal to 0x53 is never mistaken for the svc.
+
+Writing svc 83 to a broadcast destination is a mod contract violation: it would
+bypass the CSQC client filter. MSG_ONE/MSG_INIT are accumulating streams whose
+message boundary cannot be recovered, so they cannot be checked here (the mod
+contract forbids CSQC packets there; see g_csqc.h in the mod). The broadcast
+check only sees a cgamepacket written while the destination is still empty; a
+mod that writes any other message first is not caught, so this is a
+non-fatal warning rather than an error.
+====================
+*/
+static void PF2_WriteCheckCSQC (int to, int data)
+{
+	if (to == MSG_MULTICAST)
+	{
+		if (sv.multicast.cursize == 0 && data == svc_fte_cgamepacket)
+			sv.multicast_csqc = true;
+	}
+	else if ((to == MSG_BROADCAST || to == MSG_ALL) && data == svc_fte_cgamepacket)
+	{
+		sizebuf_t *d = WriteDest2(to);
+
+		if (d && d->cursize == 0)
+			Con_DPrintf("WARNING: CSQC packet written to a broadcast destination, "
+				"send it with multicast()\n");
+	}
+}
+#endif
+
 void PF2_WriteByte(int to, int data)
 {
+#ifdef SV_HAS_CSQC
+	PF2_WriteCheckCSQC(to, data);
+#endif
 	if (to == MSG_ONE)
 	{
 		client_t *cl = Write_GetClient();
@@ -1237,6 +1302,9 @@ void PF2_WriteByte(int to, int data)
 
 void PF2_WriteChar(int to, int data)
 {
+#ifdef SV_HAS_CSQC
+	PF2_WriteCheckCSQC(to, data);
+#endif
 	if (to == MSG_ONE)
 	{
 		client_t *cl = Write_GetClient();
@@ -1356,7 +1424,23 @@ void PF2_WriteString(int to, char *data)
 		}
 	}
 	else
-		MSG_WriteString(WriteDest2(to), data);
+	{
+		sizebuf_t *dest = WriteDest2(to);
+		int len = (data && *data) ? (int)strlen(data) + 1 : 1;
+
+		// SZ_GetSpace Sys_Errors when a *single* write exceeds
+		// maxsize even with allowoverflow (csqcmsgbuffer is only MAX_DATAGRAM).
+		// Such a payload can never fit the client datagram anyway, so for
+		// allowoverflow destinations mark it overflowed and drop it instead of
+		// killing the server. Non-overflow destinations keep the old Sys_Error.
+		if (dest->allowoverflow && len > dest->maxsize)
+		{
+			SZ_Clear(dest);
+			dest->overflowed = true;
+			return;
+		}
+		MSG_WriteString(dest, data);
+	}
 }
 
 void PF2_WriteEntity(int to, int data)
@@ -1411,7 +1495,7 @@ void PF2_makestatic(edict_t *ent)
 	VectorCopy(ent->v->origin, s->origin);
 	VectorCopy(ent->v->angles, s->angles);
 #ifdef FTE_PEXT_TRANS
-	s->trans = ent->xv.alpha >= 1.0f ? 0 : bound(0, (byte)(ent->xv.alpha * 254.0), 254);
+	s->trans = SV_EdictTrans(ent);
 #endif
 #ifdef FTE_PEXT_COLOURMOD
 	if (ent->xv.colourmod[0] != 1.0f && ent->xv.colourmod[1] != 1.0f && ent->xv.colourmod[2] != 1.0f)
@@ -1547,7 +1631,9 @@ void PF2_infokey(int e1, char *key, char *valbuff, int sizebuff)
 
 			if (   !strcmp(key, "date_str")
 				|| !strcmp(key, "ip") || !strncmp(key, "realip", 7) || !strncmp(key, "download", 9)
-				|| !strcmp(key, "ping") || !strcmp(key, "*userid") || !strncmp(key, "login", 6)
+				|| !strcmp(key, "ping") || !strcmp(key, "*antilag_rewind")
+				|| !strcmp(key, "*ping_current")
+				|| !strcmp(key, "*userid") || !strncmp(key, "login", 6)
 				|| !strcmp(key, "*VIP") || !strcmp(key, "*state")
 				|| !strcmp(key, "netname")
 				|| !strcmp(key, "mapname") || !strcmp(key, "modelname")
@@ -1586,8 +1672,28 @@ void PF2_infokey(int e1, char *key, char *valbuff, int sizebuff)
 			strlcpy(ov, NET_BaseAdrToString (cl->realip), sizeof(ov));
 		else if (!strncmp(key, "download", 9))
 			snprintf(ov, sizeof(ov), "%d", cl->file_percent ? cl->file_percent : -1); //bliP: file percent
+		else if (!strcmp(key, "*antilag_rewind")) {
+			snprintf(ov, sizeof(ov), "%.6f", SV_ClientAntilagRewindMsec(cl));
+		}
+		else if (!strcmp(key, "*ping_current")) {
+			// the acknowledged frame's ping, not the averaged one SV_CalcPing returns
+			client_frame_t *frame = &cl->frames[cl->netchan.incoming_acknowledged & UPDATE_MASK];
+
+			if (frame->ping_time > 0) {
+				snprintf(ov, sizeof(ov), "%.6f", frame->ping_time * 1000);
+			}
+			else {
+				snprintf(ov, sizeof(ov), "%d", (int)SV_CalcPing(cl));
+			}
+		}
 		else if (!strcmp(key, "ping"))
 			snprintf(ov, sizeof(ov), "%d", (int)SV_CalcPing(cl));
+#ifdef SV_HAS_CSQC
+		else if (!strcmp(key, "csqcactive") || !strcmp(key, "*csqcactive"))
+		{
+			snprintf(ov, sizeof(ov), "%d", (int)cl->csqcactive);
+		}
+#endif
 		else if (!strcmp(key, "*userid"))
 			snprintf(ov, sizeof(ov), "%d", cl->userid);
 		else if (!strncmp(key, "login", 6))
@@ -1637,7 +1743,15 @@ void PF2_multicast(float x, float y, float z, int to)
 	o[0] = x;
 	o[1] = y;
 	o[2] = z;
-	SV_Multicast(o, to);
+#ifdef SV_HAS_CSQC
+	// A CSQC packet (first byte svc_fte_cgamepacket) goes to CSQC clients only.
+	// MULTICAST_MVD_HIDDEN is a raw hidden block, not a CSQC packet, so it is
+	// never routed here even if its first byte happens to be 0x53.
+	if (sv.multicast_csqc && to != MULTICAST_MVD_HIDDEN)
+		SV_CSQCMulticast (o, to);
+	else
+#endif
+		SV_Multicast (o, to);
 }
 
 /*
@@ -1680,7 +1794,6 @@ pr2_fopen_files_t pr2_fopen_files[MAX_PR2_FILES];
 int pr2_num_open_files = 0;
 
 char* cmodes[]={"rb","r","wb","w","ab","a"};
-// FIXME: read from paks
 int PF2_FS_OpenFile(char *name, fileHandle_t *handle, fsMode_t fmode)
 {
 	int i, ret = -1;
@@ -1709,11 +1822,7 @@ int PF2_FS_OpenFile(char *name, fileHandle_t *handle, fsMode_t fmode)
 	{
 	case FS_READ_BIN:
 	case FS_READ_TXT:
-#ifndef SERVERONLY
-		pr2_fopen_files[i].handle = FS_OpenVFS(name, cmodes[fmode], FS_ANY);
-#else
 		pr2_fopen_files[i].handle = FS_OpenVFS(name, cmodes[fmode], FS_GAME);
-#endif
 
 		if(!pr2_fopen_files[i].handle)
 		{
@@ -1729,8 +1838,6 @@ int PF2_FS_OpenFile(char *name, fileHandle_t *handle, fsMode_t fmode)
 	case FS_WRITE_TXT:
 	case FS_APPEND_BIN:
 	case FS_APPEND_TXT:
-		// well, perhaps we we should create path...
-		//		FS_CreatePathRelative(name, FS_GAME_OS);
 		pr2_fopen_files[i].handle = FS_OpenVFS(name, cmodes[fmode], FS_GAME_OS);
 		if ( !pr2_fopen_files[i].handle )
 		{
@@ -1902,7 +2009,7 @@ intptr_t PF2_FS_GetFileList(char *path, char *ext,
 		snprintf (netpath, sizeof (netpath), "%s/%s", gpath, path);
 
 		// reg exp search...
-		dir = Sys_listdir(netpath, ext, SORT_NO);
+		dir = Sys_listdir_no_metadata(netpath, ext);
 
 		for (j = 0; i < list_cnt && dir.files[j].name[0]; j++, i++)
 		{
@@ -1924,11 +2031,7 @@ intptr_t PF2_FS_GetFileList(char *path, char *ext,
 
 			// skip file extension
 			if (!(flags & FILELIST_WITH_EXT)) {
-#ifndef SERVERONLY
-				COM_StripExtension(fullname, fullname, sizeof(fullname));
-#else
-				COM_StripExtension(fullname);
-#endif
+				COM_StripExtension(fullname, fullname, 0);
 			}
 
 			list[i] = Q_strdup(fullname); // a bit below we will free it
@@ -1965,6 +2068,115 @@ intptr_t PF2_FS_GetFileList(char *path, char *ext,
 	for (i = 0; i < list_cnt; i++)
 		Q_free(list[i]);
 	return numfiles;
+}
+
+#ifdef SV_HAS_CSQC
+// Shared broadcast/unicast body of both setsendneeded traps. The mask is
+// already shifted to its final position in the pending word (PRESENT/REMOVED
+// in bits 0..1 are engine-side and must not be touched by mods).
+static void EXT_SetSendNeeded_Apply(unsigned int subject, uint64_t fl, unsigned int to)
+{
+	if (!to)
+	{	// broadcast
+		unsigned int i;
+		for (i = 0; i < MAX_CLIENTS; i++)
+			if (svs.clients[i].pendingcsqcbits && subject < (unsigned int)svs.clients[i].max_net_ents)
+				svs.clients[i].pendingcsqcbits[subject] |= fl;
+	}
+	else
+	{
+		to--;
+		if (to >= MAX_CLIENTS || !svs.clients[to].pendingcsqcbits || subject >= (unsigned int)svs.clients[to].max_net_ents)
+			return;
+		svs.clients[to].pendingcsqcbits[subject] |= fl;
+	}
+}
+
+intptr_t EXT_SetSendNeeded(intptr_t *args)
+{
+	// trap_SetSendNeeded(subject, flags, to)
+	//   subject - entity number to flag
+	//   flags   - changed-field bits (shifted by SENDFLAGS_SHIFT on resend)
+	//   to      - 0 = broadcast, 1..N = specific client
+	unsigned int subject = (unsigned int)args[1];
+	// args[] are intptr_t and both VM backends sign-extend the mod's 32-bit
+	// value (vm_interpreted.c / vm_x86.c movsxd), so a mask with bit31 set must
+	// be re-cast to uint32_t first or it would pollute bits 32..63.
+	uint64_t fl = (uint64_t)(uint32_t)args[2] << SENDFLAGS_SHIFT;
+	unsigned int to = (unsigned int)args[3];
+
+	EXT_SetSendNeeded_Apply(subject, fl, to);
+	return 0;
+}
+
+// trap_SetSendNeeded64(subject, flagslo, flagshi, to)
+ //   64-bit setsendneeded variant: the mod's mask (62 usable bits: lo = 0..31,
+ //   hi = 32..61) is passed as two ints, since VM word sizes (native and QVM)
+ //   are 32-bit. PRESENT/REMOVED (bits 0..1 of the pending word) are engine-side,
+ //   so the mask is trimmed to 62 bits BEFORE the shift to avoid touching them.
+intptr_t EXT_SetSendNeeded64(intptr_t *args)
+{
+	unsigned int subject = (unsigned int)args[1];
+	uint64_t fl = ((uint64_t)(uint32_t)args[2]) | ((uint64_t)(uint32_t)args[3] << 32);
+	unsigned int to = (unsigned int)args[4];
+
+	fl &= (SENDFLAGS_USABLE >> SENDFLAGS_SHIFT);
+	fl <<= SENDFLAGS_SHIFT;
+
+	EXT_SetSendNeeded_Apply(subject, fl, to);
+	return 0;
+}
+
+// trap_clientstat(statnum, type, fieldoffset)
+intptr_t EXT_clientstat(intptr_t *args)
+{
+	SV_QCStatFieldIdx (args[2], args[3], args[1]);
+	return 0;
+}
+
+// trap_pointerstat(statnum, type, ptr)
+intptr_t EXT_pointerstat(intptr_t *args)
+{
+	void *ptr = VM_ArgPtr(args[3]);
+	SV_QCStatPtr (args[2], ptr, args[1]);
+	return 0;
+}
+
+// trap_globalstat(statnum, type, name)
+intptr_t EXT_globalstat(intptr_t *args)
+{
+	SV_QCStatGlobal (args[2], VMA(3), args[1]);
+	return 0;
+}
+
+// trap_qcrequestarg(idx, buf, size): copies argument idx of the qcrequest
+// currently being dispatched into the mod's buf and returns its type
+// (QCREQ_T_*, or -1 on out-of-range idx). Only meaningful inside the
+// GAME_QCREQUEST callback.
+intptr_t EXT_QCRequestArg(intptr_t *args)
+{
+	if (args[3] <= 0)
+		return -1;	// negative size would skip VM_CheckBounds and turn into a huge dstsize
+	VM_CheckBounds(sv_vm, args[2], args[3]);
+	return SV_QCRequestArg(args[1], VMA(2), args[3]);
+}
+#endif
+
+/*
+ * Marks the entity as already run for the current server frame, making
+ * SV_RunEntity skip its physics and think. For mods that step an entity
+ * themselves (e.g. antilagged projectiles) and do not want the engine to
+ * run it again this frame.
+ */
+intptr_t EXT_SkipEntityPhysics(intptr_t *args)
+{
+	int entnum = (int)args[1];
+
+	if (entnum <= 0 || entnum >= sv.num_edicts)
+		return 0;
+
+	EDICT_NUM(entnum)->e.lastruntime = sv.time;
+	return 0;
 }
 
 // To prevent mods from hardcoding field offsets which would cause engine incompatibilities.
@@ -2050,6 +2262,20 @@ static intptr_t EXT_MapExtFieldPtr(intptr_t *args)
 		{
 			return offsetof(ext_entvars_t, colourmod) | GetExtFieldCookie();
 		}
+#ifdef SV_HAS_CSQC
+		if (!strcmp(key, "sendflags"))
+		{
+			return offsetof(ext_entvars_t, sendflags) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "SendEntity"))
+		{
+			return offsetof(ext_entvars_t, sendentity) | GetExtFieldCookie();
+		}
+		if (!strcmp(key, "pvsflags"))
+		{
+			return offsetof(ext_entvars_t, pvsflags) | GetExtFieldCookie();
+		}
+#endif
 	}
 
 	return 0;
@@ -2120,7 +2346,7 @@ int PF2_Add_Bot(char *name, int bottomcolor, int topcolor, char *skin)
 	int old_self;
 	char info[MAX_EXT_INFO_STRING];
 
-	// count up the clients and spectators
+	// Count active player slots.
 	clients = 0;
 	for ( i = 0, cl = svs.clients; i < MAX_CLIENTS; i++, cl++ )
 	{
@@ -2156,6 +2382,7 @@ int PF2_Add_Bot(char *name, int bottomcolor, int topcolor, char *skin)
 	}
 
 	SV_ClearEntityHistory(newcl);
+	SV_ClearServerinfoQueue(&newcl->serverinfo_queue);
 	memset(newcl, 0, sizeof(*newcl));
 	edictnum = (newcl - svs.clients) + 1;
 	ent = EDICT_NUM(edictnum);
@@ -2224,7 +2451,7 @@ int PF2_Add_Bot(char *name, int bottomcolor, int topcolor, char *skin)
 	newcl->disable_updates_stop = -1.0;	// Vladis
 
 	MVD_PlayerReset(edictnum - 1);
-	SV_FullClientUpdate( newcl, &sv.reliable_datagram );
+	newcl->sendinfo = true;
 
 	old_self = pr_global_struct->self;
 	pr_global_struct->time = sv.time;
@@ -2244,6 +2471,7 @@ void RemoveBot(client_t *cl)
 		return;
 
 	SV_ClearEntityHistory(cl);
+	SV_ClearServerinfoQueue(&cl->serverinfo_queue);
 	pr_global_struct->self = EDICT_TO_PROG(cl->edict);
 	if ( sv_vm )
 		PR2_GameClientDisconnect(0);
@@ -2256,7 +2484,7 @@ void RemoveBot(client_t *cl)
 	Info_RemoveAll(&cl->_userinfo_ctx_);
 	Info_RemoveAll(&cl->_userinfoshort_ctx_);
 
-	SV_FullClientUpdate( cl, &sv.reliable_datagram );
+	cl->sendinfo = true;
 	cl->isBot = 0;
 }
 
@@ -2321,7 +2549,10 @@ void PF2_SetBotUserInfo(int entnum, char *key, char *value, int flags)
 		{
 			char *nuw = Info_Get( &cl->_userinfo_ctx_, key );
 
-			Info_Set( &cl->_userinfoshort_ctx_, key, nuw );
+			if ( flags & SETUSERINFO_STAR )
+				Info_SetStar( &cl->_userinfoshort_ctx_, key, nuw );
+			else
+				Info_Set( &cl->_userinfoshort_ctx_, key, nuw );
 
 			i = cl - svs.clients;
 			MSG_WriteByte( &sv.reliable_datagram, svc_setinfo );

@@ -41,7 +41,6 @@ extern cvar_t name;
 extern int ping_phase;
 extern double ping_pos;
 extern int updating_sources;
-extern int rebuild_servers_list;
 extern unsigned d_8to24table[256];
 
 unsigned int GL_TextureNameFromReference(texture_ref ref);
@@ -194,7 +193,7 @@ void MUI_SetClipboard(const char *text)
 
 void *MUI_LoadFile(const char *path, int *size)
 {
-	vfsfile_t *f = FS_OpenVFS(path, "rb", FS_ANY);
+	vfsfile_t *f = FS_OpenVFS(path, "rb", COM_IsExplicitOSPath(path) ? FS_NONE_OS : FS_GAME);
 	vfserrno_t err;
 	byte *data;
 	int length;
@@ -402,11 +401,11 @@ int MUI_Browser_Snapshot(mui_server_t *out, int max)
 	// The refresh thread rewrites the server list while updating sources and the server
 	// infos while querying them (phase 2). While it only pings (phase 1), reading is fine,
 	// the classic browser does it too.
-	if (ping_phase > 1 || updating_sources || (ping_phase && rebuild_servers_list)) {
+	if (ping_phase > 1 || updating_sources || (ping_phase && SDL_AtomicGet(&rebuild_servers_list))) {
 		return -1;
 	}
 
-	if (rebuild_servers_list) {
+	if (SDL_AtomicGet(&rebuild_servers_list)) {
 		Rebuild_Servers_List();
 	}
 
@@ -421,7 +420,7 @@ int MUI_Browser_Snapshot(mui_server_t *out, int max)
 		}
 
 		memset(server, 0, sizeof(*server));
-		strlcpy(server->address, s->display.ip, sizeof(server->address));
+		strlcpy(server->address, NET_AdrToString(s->address), sizeof(server->address));
 		value = ValueForKey(s, "hostname");
 		MUI_PlainText(server->name, value && value[0] ? value : s->display.name, sizeof(server->name));
 		MUI_PlainText(server->map, s->display.map, sizeof(server->map));
@@ -490,7 +489,10 @@ static void MUI_Browser_Connect(const char *address, qbool spectator)
 		return;
 	}
 
-	if (sb_findroutes.integer && NET_StringToAdr(address, &adr)) {
+	if (sb_findroutes.integer && NET_StringToAdrList(address, &adr, 1)) {
+		if (!adr.port) {
+			adr.port = htons(PORT_SERVER);
+		}
 		Cbuf_AddText(spectator ? "spectator 1\n" : "spectator 0\n");
 		SB_PingTree_ConnectBestPath(&adr);
 	}

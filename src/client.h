@@ -313,6 +313,8 @@ typedef struct
 	int             pscript_emitframe;
 	int             pscript_trailtype;  // the type pscript_trail was last used for
 	int             pscript_emittype;   // the type pscript_emit was last used for
+	trailkey_t      pscript_msgtrail;   // svc_fte_trailparticles trail of this entity
+	int             pscript_msgtype;    // the type pscript_msgtrail was last used for
 } centity_t;
 
 // Scripted emitter of the static entity with the same index, kept out of
@@ -372,7 +374,7 @@ typedef struct {
 	char	map[MAX_STYLESTRING];
 } lightstyle_t;
 
-#define	MAX_STATIC_ENTITIES	2048		// torches, etc
+#define	MAX_STATIC_ENTITIES	4096		// torches, etc
 #define	MAX_DEMOS			8
 #define	MAX_DEMONAME		16
 
@@ -391,7 +393,8 @@ typedef enum
 	dl_vwep_model,
 	dl_sound,
 	dl_skin,
-	dl_single
+	dl_single,
+	dl_server_demo
 } dltype_t;		// download type
 
 typedef enum demoseekingtype_e
@@ -472,7 +475,7 @@ typedef struct
 	char		servername[MAX_OSPATH];	///< name of server from original connect
 	int			qport;
 	netadr_t	server_adr;
-	int socketip;
+	socket_t socketip;
 
 	//
 	// Variables related to client cmds aka clc_stringcmd, unreliable part, reliable part goes to cls.netchan.message
@@ -482,7 +485,7 @@ typedef struct
 	sizebuf_t	cmdmsg;
 
 	// TCPCONNECT
-	int			sockettcp;
+	socket_t			sockettcp;
 	netadr_t	sockettcpdest;
 	byte		tcpinbuffer[1500];
 	int 		tcpinlen;
@@ -505,6 +508,7 @@ typedef struct
 	char		downloadtempname[MAX_PATH];
 	char		downloadname[MAX_PATH];
 	int			downloadnumber;
+	qbool		downloadrequested;			///< a download command was sent, but the first block has not arrived yet
 	dltype_t	downloadtype;
 	int			downloadpercent;
 	int			downloadrate;
@@ -517,6 +521,7 @@ typedef struct
 
 #ifdef PROTOCOL_VERSION_FTE
 	unsigned int fteprotocolextensions; ///< the extensions we told the server that we support.
+	unsigned int fteprotocolextensions_offered; ///< offered on connect, or supported at playback start; serverdata leaves it
 #endif
 #ifdef PROTOCOL_VERSION_FTE2
 	unsigned int fteprotocolextensions2; ///< the extensions we told the server that we support.
@@ -640,7 +645,8 @@ typedef struct {
 typedef struct {
 	int			servercount;		///< server identification for prespawns
 
-	char		serverinfo[MAX_SERVERINFO_STRING];
+	char		*serverinfo;		///< serverinfo_size bytes; CL_ClearState keeps and empties it
+	int			serverinfo_size;	///< cl_serverinfo_bytelimit
 
 	int			protoversion;
 	// some important serverinfo keys are mirrored here:
@@ -698,7 +704,7 @@ typedef struct {
 									// is rendering at.  always <= realtime
 
 	double		servertime;
-	qbool		servertime_works;	///< Does the server actually send STAT_TIME/svc_time?
+	qbool		servertime_works;	///< Have we received server time through STAT_TIME, svc_time or CSQC?
 	double		gametime;			///< match duration
 	double		gamestarttime;		///< this gets saved on match start
 	double		gamepausetime;		///< this gets increased during the pause
@@ -855,6 +861,12 @@ typedef struct {
 	qbool map_fog_enabled;
 	float map_fog_sky;
 
+	// liquid alpha read from worldspawn, negative when the map sets none
+	float map_wateralpha;
+	float map_slimealpha;
+	float map_lavaalpha;
+	float map_telealpha;
+
 	// sv_safestrafe client-side prediction
 	struct {
 		int      pending_frames;    // Frames of forced stop remaining
@@ -980,12 +992,20 @@ extern byte		*host_colormap;
 // cl_main
 
 void CL_Init (void);
+// Allocates cl.serverinfo at the default size; CL_Init applies cl_serverinfo_bytelimit.
+void CL_InitServerinfo (void);
+void CL_SetFullServerinfo(const char *info);
 void CL_ClearState (void);
+#ifdef PROTOCOL_VERSION_FTE
+unsigned int CL_SupportedFTEExtensions(void);
+#endif
 void CL_BeginServerConnect(void);
 void CL_Disconnect (void);
 void CL_Disconnect_f (void);
 void CL_Reconnect_f (void);
 qbool CL_ConnectedToProxy(void);
+qbool CL_OnLocalServer(void);
+qbool CL_LocalNQGame(void);
 void CL_MakeActive(void);
 
 extern char emodel_name[], pmodel_name[];
@@ -1122,8 +1142,10 @@ void CL_ParseServerMessage (void);
 void CL_EZCSQC_InitializeEntities(void);
 void CL_EZCSQC_PrepareParticleFrame(void);
 #endif
+void CL_ParseFTEPrecache(void);
 void CL_NewTranslation (int slot);
-qbool CL_CheckOrDownloadFile (char *filename);
+qbool CL_Download_ValidateFilename(const char *filename);
+qbool CL_CheckOrDownloadFile(const char *filename);
 qbool CL_IsUploading(void);
 void CL_NextUpload(void);
 void CL_StartUpload (byte *data, int size);
@@ -1151,6 +1173,14 @@ void CL_InitTEnts (void);
 void CL_InitTEntsCvar(void);
 void CL_ClearTEnts (void);
 void CL_ParseTEnt (void);
+// svc_fte_effect, or svc_fte_effect2 with a short model index and start frame.
+void CL_ParseEffect(qbool effect2);
+// svc_fte_trailparticles: a trail of a server numbered effect, continued
+// between messages for the same entity. Without the effect a blood trail.
+void CL_ParseTrailParticles(void);
+// svc_fte_pointparticles, or svc_fte_pointparticles1 when compact. Without
+// the effect a burst of classic particles.
+void CL_ParsePointParticles(qbool compact);
 void CL_ExplosionSprite (vec3_t);
 void CL_ClearPlayerBeams(void);
 void CL_UpdateTEnts(void);
@@ -1174,6 +1204,8 @@ void CL_InitEnts(void);
 void CL_AddEntity (entity_t *ent);
 void CL_ClearScene (void) ;
 void CL_AddParticleTrail(entity_t* ent, centity_t* cent, customlight_t* cst_lt, entity_state_t *state);
+int CL_EntityTrailEffect(int number);
+void CL_RocketLight(vec3_t origin, int lightkey, centity_t *cent, int coronakey, int *coronaslot, customlight_t *cst_lt);
 qbool CL_ScriptedEmitter(const entity_t *ent);
 qbool CL_RunModelEmitter(entity_t *ent, trailkey_t *key, int *frame, int *type);
 
@@ -1188,6 +1220,7 @@ void CL_DecayLights (void);
 void CL_SetSolidPlayers (int playernum);
 void CL_SetUpPlayerPrediction(qbool dopred);
 void CL_EmitEntities (void);
+void CL_EmitEntitiesKeepScene(void); // CSQC #301: link engine entities without clearing the scene
 void CL_ClearProjectiles (void);
 /* Base RD decoding and ownership; only selected after RD negotiation. */
 // Project retained RD state into the existing render/prediction interfaces, one entity at a time.
@@ -1236,6 +1269,7 @@ void CL_SpraysInvalidateRendererTextures(void);
 void CL_SpraysAddToScene(void);
 void CL_SpraysDisconnect(void);
 void CL_SpraysParseServerMessage(qbool demo_tolerant);
+void CL_SpraysParseHiddenMessage(int size);
 void CL_SpraysUploadNext(void);
 void CL_DisableLerpMove(void);
 

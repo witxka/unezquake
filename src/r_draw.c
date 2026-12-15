@@ -35,11 +35,13 @@ $Id: gl_draw.c,v 1.104 2007-10-18 05:28:23 dkure Exp $
 #include "r_state.h"
 #include "r_trace.h"
 #include "r_renderer.h"
+#include "vfs.h"
 
 void CachePics_Init(void);
 void Draw_InitCharset(void);
 void CachePics_LoadAmmoPics(mpic_t* ibar);
 void Draw_SetCrosshairTextMode(qbool enabled);
+static void Draw_LoadConback(const char *picture);
 
 void GLC_DrawDisc(void);
 
@@ -469,12 +471,26 @@ static void Draw_CopyMPICKeepSize(mpic_t *dst, mpic_t *src)
 	memcpy((byte*)&dst->height, height, sizeof(height));
 }
 
+// A lmp that a mod brings is not replaced by an image that was made for the base game's lmp.
+// Only the default picture name means that replacement; another name is the user's choice.
+static qbool Draw_ConbackLmpOnly(const char *picture)
+{
+	return strcmp(com_gamedirfile, "qw") && !strcasecmp(picture, "conback") && FS_FileInGameDir("gfx/conback.lmp") && !R_ImageInGameDir("gfx/conback");
+}
+
 void OnChange_scr_conpicture(cvar_t *v, char *s, qbool *cancel)
 {
 	mpic_t *pic_24bit;
 
 	if (!s[0])
 		return;
+
+	// Load the mod's lmp again, as another picture may be shown now.
+	if (Draw_ConbackLmpOnly(s))
+	{
+		Draw_LoadConback(s);
+		return;
+	}
 
 	if (!(pic_24bit = R_LoadPicImage(va("gfx/%s", s), "conback", 0, 0, 0)))
 	{
@@ -516,7 +532,7 @@ void customCrosshair_Init(void)
 	customcrosshair_loaded = CROSSHAIR_NONE;
 	R_TextureReferenceInvalidate(crosshairtexture_txt.texnum);
 
-	if (!(f = FS_OpenVFS("crosshairs/crosshair.txt", "rb", FS_ANY))) {
+	if (!(f = FS_OpenVFS("crosshairs/crosshair.txt", "rb", FS_GAME))) {
 		return;
 	}
 
@@ -712,9 +728,9 @@ mpic_t *Draw_CachePicSafe(const char *path, qbool crash, qbool only24bit)
 	char lmp_path[MAX_PATH];
 	mpic_t *fpic;
 	mpic_t *pic_24bit;
-	qbool lmp_found = false;
-	qpic_t *dat = NULL;
-	vfsfile_t *v = NULL;
+	qpic_t *dat;
+	int lmp_len = 0;
+	qbool lmp_only;
 
 	// Check if the picture was already cached, if so inc refcount.
 	if ((fpic = CachePic_Find(path, true))) {
@@ -741,26 +757,26 @@ mpic_t *Draw_CachePicSafe(const char *path, qbool crash, qbool only24bit)
 	}
 
 	// Load the ".lmp" file.
-	if ((v = FS_OpenVFS(lmp_path, "rb", FS_ANY))) {
-		VFS_CLOSE(v);
-
-		if (!(dat = (qpic_t *)FS_LoadTempFile(lmp_path, NULL))) {
-			if(crash) {
-				Sys_Error ("Draw_CachePicSafe: failed to load %s", lmp_path);
-			}
-			return NULL;
-		}
-		lmp_found = true;
-
-		// Make sure the width and height are correct.
-		SwapPic (dat);
+	dat = (qpic_t *)FS_LoadGameTempFile(lmp_path, &lmp_len);
+	if (dat && lmp_len < 8) {
+		dat = NULL;
 	}
+	if (dat) {
+		SwapPic (dat);
+		// Ignore a lmp whose header claims more pixels than the file holds.
+		if (dat->width <= 0 || dat->height <= 0 || (long long)dat->width * dat->height > lmp_len - 8) {
+			dat = NULL;
+		}
+	}
+
+	// A lmp that a mod brings is not replaced by an image that was made for the base game's lmp.
+	lmp_only = dat && strcmp(com_gamedirfile, "qw") && FS_FileInGameDir(lmp_path) && !R_ImageInGameDir(path);
 
 	// Try loading the 24-bit picture.
 	// If that fails load the data for the lmp instead.
-	if ((pic_24bit = R_LoadPicImage(path, NULL, 0, 0, TEX_ALPHA))) {
+	if (!lmp_only && (pic_24bit = R_LoadPicImage(path, NULL, 0, 0, TEX_ALPHA))) {
 		// Only use the lmp-data if there was one.
-		if (lmp_found) {
+		if (dat) {
 			pic_24bit->width = dat->width;
 			pic_24bit->height = dat->height;
 		}
@@ -854,8 +870,6 @@ static void Draw_Precache(void)
 		Draw_CachePic(i);
 	}
 }
-
-void Draw_InitConback (void);
 
 void Draw_Shutdown(void)
 {
@@ -1454,6 +1468,27 @@ void Draw_SAlphaSubPic2(float x, float y, mpic_t *pic, int src_x, int src_y, int
 	R_Draw_SAlphaSubPic2(x, y, pic, src_width, src_height, newsl, newtl, newsh, newth, scale_x, scale_y, alpha);
 }
 
+void Draw_SColoredSubPic2(float x, float y, mpic_t *pic, int src_x, int src_y, int src_width, int src_height, float scale_x, float scale_y, int r, int g, int b, float alpha)
+{
+	float newsl, newtl, newsh, newth;
+	float oldglwidth, oldglheight;
+
+	oldglwidth = pic->sh - pic->sl;
+	oldglheight = pic->th - pic->tl;
+
+	newsl = pic->sl + (src_x * oldglwidth) / (float)pic->width;
+	newsh = newsl + (src_width * oldglwidth) / (float)pic->width;
+
+	newtl = pic->tl + (src_y * oldglheight) / (float)pic->height;
+	newth = newtl + (src_height * oldglheight) / (float)pic->height;
+
+	alpha *= overall_alpha;
+
+	R_Draw_SColoredSubPic2(x, y, pic, src_width, src_height, newsl, newtl, newsh, newth,
+		scale_x, scale_y, bound(0, r, 255) / 255.0f, bound(0, g, 255) / 255.0f,
+		bound(0, b, 255) / 255.0f, alpha);
+}
+
 void Draw_SAlphaSubPic(float x, float y, mpic_t *pic, int src_x, int src_y, int src_width, int src_height, float scale, float alpha)
 {
 	Draw_SAlphaSubPic2(x, y, pic, src_x, src_y, src_width, src_height, scale, scale, alpha);
@@ -1561,31 +1596,34 @@ void Draw_ClearConback(void)
 	last_mapname[0] = 0;
 }
 
-void Draw_InitConback(void)
+static void Draw_LoadConback(const char *picture)
 {
 	qpic_t *cb;
 	mpic_t *pic_24bit;
-
-	// Level shots init. It's cache based so don't free!
-	// Expect the cache to be wiped thus render the old data invalid
-	Draw_DeleteOldLevelshot(last_lvlshot);
-	Draw_ClearConback();
+	int len;
 
 	if (!glConfig.initialized) {
 		return;
 	}
 
-	if (!(cb = (qpic_t *)FS_LoadHeapFile("gfx/conback.lmp", NULL))) {
+	if (!(cb = (qpic_t *)FS_LoadGameHeapFile("gfx/conback.lmp", &len))) {
 		Sys_Error("Couldn't load gfx/conback.lmp");
 		return;
 	}
+	if (len < 8) {
+		Sys_Error("Draw_LoadConback: gfx/conback.lmp is %d bytes, shorter than its 8-byte header", len);
+	}
 	SwapPic (cb);
 
-	if (cb->width != 320 || cb->height != 200) {
-		Sys_Error("Draw_InitConback: conback.lmp size is not 320x200");
+	// Any size is accepted, as long as the header does not claim more pixels than the file holds.
+	if (cb->width <= 0 || cb->height <= 0) {
+		Sys_Error("Draw_LoadConback: gfx/conback.lmp has an invalid size of %dx%d", cb->width, cb->height);
+	}
+	if ((long long)cb->width * cb->height > len - 8) {
+		Sys_Error("Draw_LoadConback: gfx/conback.lmp claims %dx%d pixels but holds only %d bytes of them", cb->width, cb->height, len - 8);
 	}
 
-	if ((pic_24bit = R_LoadPicImage(va("gfx/%s", scr_conpicture.string), "conback", 0, 0, TEX_ALPHA))) {
+	if (!Draw_ConbackLmpOnly(picture) && (pic_24bit = R_LoadPicImage(va("gfx/%s", picture), "conback", 0, 0, TEX_ALPHA))) {
 		Draw_CopyMPICKeepSize(&conback, pic_24bit);
 	}
 	else {
@@ -1637,6 +1675,16 @@ void Draw_MapVote(float x, float y, int width, int height, float alpha_override)
         Draw_FitPicAlphaCenter(x, y, width, height, lvlshot, alpha);
     else
         Draw_FitPicAlphaCenter(x, y, width, height, &conback, alpha);
+}
+
+void Draw_InitConback(void)
+{
+	// Level shots init. It's cache based so don't free!
+	// Expect the cache to be wiped thus render the old data invalid
+	Draw_DeleteOldLevelshot(last_lvlshot);
+	Draw_ClearConback();
+
+	Draw_LoadConback(scr_conpicture.string);
 }
 
 void Draw_ConsoleBackground(int lines)

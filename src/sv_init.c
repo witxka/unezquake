@@ -52,6 +52,9 @@ int	fofs_client_nextthink;
 int	fofs_client_thinkindex;
 int	fofs_client_ping;
 int fofs_client_predflags;
+int fofs_alpha;
+int fofs_traileffectnum;
+int fofs_emiteffectnum;
 
 /*
 ================
@@ -139,7 +142,7 @@ static void SV_CreateBaseline (void)
 		}
 
 #ifdef FTE_PEXT_TRANS
-		svent->e.baseline.trans = svent->xv.alpha >= 1.0f ? 0 : bound(0, (byte)(svent->xv.alpha * 254.0), 254);
+		svent->e.baseline.trans = SV_EdictTrans(svent);
 #endif
 #ifdef FTE_PEXT_COLOURMOD
 		svent->e.baseline.colourmod[0] = bound(0, svent->xv.colourmod[0] * (256.0f / 8.0f), 255);
@@ -194,7 +197,7 @@ static unsigned SV_CheckModel(char *mdl)
 	int mark;
 
 	mark = Hunk_LowMark ();
-	buf = (byte *) FS_LoadHunkFile (mdl, &filesize);
+	buf = (byte *) FS_LoadGameHunkFile (mdl, &filesize);
 	if (!buf)
 	{
 		if (!strcmp (mdl, "progs/player.mdl"))
@@ -212,6 +215,64 @@ static unsigned SV_CheckModel(char *mdl)
 
 	return crc;
 }
+
+#ifdef SV_HAS_CSQC
+// Set when a PR1 progs gets csprogs offered. PR1 has no CSQC entities or
+// events, but a csprogs that only draws a HUD runs on the stats the progs
+// register with clientstat.
+static qbool sv_pr1_csqc;
+
+// CSQC is offered for every PR2 mod (native/QVM), and for a PR1 progs when a
+// csprogs was loaded.
+qbool SV_CSQCActive(void)
+{
+	return sv_vm != NULL || sv_pr1_csqc;
+}
+
+// A NetQuake progs.dat can send FTE's particle messages, which need the
+// extension even without csprogs; a client that takes it without *csprogs
+// loads no module.
+void SV_UpdateCSQCExtension(void)
+{
+	if (SV_CSQCActive() || pr_nqprogs)
+		svs.fteprotocolextensions |= FTE_PEXT_CSQC;
+	else
+		svs.fteprotocolextensions &= ~FTE_PEXT_CSQC;
+}
+
+static void SV_LoadCSQC(void)
+{
+	extern cvar_t sv_csqc_progname;
+	byte *file = NULL;
+	int size;
+
+	// Every kind of game code gets the csprogs, wherever it is found.
+	sv_pr1_csqc = false;
+	if (sv_csqc_progname.string[0])
+		file = FS_LoadGameTempFile(sv_csqc_progname.string, &size);
+
+	// "no csprogs" state (checksum 0 + empty star keys); set it in one place.
+	if (!file)
+	{
+		sv.csqcchecksum = 0;
+		Info_SetValueForStarKey(svs.info, "*csprogs", "", svs.info_size);
+		Info_SetValueForStarKey(svs.info, "*csprogssize", "", svs.info_size);
+		Info_SetValueForStarKey(svs.info, "*csprogsname", "", svs.info_size);
+		return;
+	}
+	sv_pr1_csqc = (sv_vm == NULL);
+
+	{
+		char text[64];
+		sv.csqcchecksum = Com_BlockChecksum(file, size);
+		sprintf(text, "0x%x", sv.csqcchecksum);
+		Info_SetValueForStarKey(svs.info, "*csprogs", text, svs.info_size);
+		sprintf(text, "0x%x", (unsigned int)size);
+		Info_SetValueForStarKey(svs.info, "*csprogssize", text, svs.info_size);
+		Info_SetValueForStarKey(svs.info, "*csprogsname", sv_csqc_progname.string, svs.info_size);
+	}
+}
+#endif
 
 /* Select visibility policy for a freshly loaded server map. */
 static cm_vispolicy_t SV_VisibilityPolicy(void)
@@ -302,12 +363,23 @@ void SV_ShutdownGame(void)
 		Q_free(sv.edicts);
 	}
 
+#ifdef SV_HAS_CSQC
+	SV_FreeCSQCList();
+#endif
+
 	sv.game_edicts = NULL;
 	sv_player = NULL;
 	for (i = 0; i < MAX_CLIENTS; i++)
 	{
 		SV_ClearEntityHistory(&svs.clients[i]);
 		svs.clients[i].edict = NULL;
+#ifdef SV_HAS_CSQC
+		/* Each map must enable CSQC again. Keep negotiated capabilities so CSQC
+		 * can resume after switching from PR2 to PR1 and back. */
+		svs.clients[i].csqcactive = false;
+		Q_free(svs.clients[i].pendingcsqcbits);
+		svs.clients[i].max_net_ents = 0;
+#endif
 	}
 	SV_ClearEntityHistory(&demo.recorder);
 }
@@ -370,7 +442,7 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 			svs.clients[i].state = cs_free;
 			Info_RemoveAll(&svs.clients[i]._userinfo_ctx_);
 			Info_RemoveAll(&svs.clients[i]._userinfoshort_ctx_);
-			SV_FullClientUpdate(&svs.clients[i], &sv.reliable_datagram);
+			/* No roster update needed: sv is cleared below and clients re-sign on. */
 			svs.clients[i].isBot = 0;
 		}
 	}
@@ -402,6 +474,7 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		Cvar_SetValue(&coop, 0);
 		Cvar_SetValue(&teamplay, 0);
 		Cvar_SetValue(&maxclients, 1);
+		Cvar_SetValue(&watervis, 1);
 		Cvar_Set(&sv_progsname, "spprogs"); // force progsname
 #ifdef USE_PR2
 		Cvar_SetValue(&sv_progtype, 0); // force .dat
@@ -432,11 +505,11 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 
 	if ((sv_cheats.value || devmap) && !sv_allow_cheats) {
 		sv_allow_cheats = true;
-		Info_SetValueForStarKey (svs.info, "*cheats", "ON", MAX_SERVERINFO_STRING);
+		Info_SetValueForStarKey (svs.info, "*cheats", "ON", svs.info_size);
 	}
 	else if ((!sv_cheats.value && !devmap) && sv_allow_cheats) {
 		sv_allow_cheats = false;
-		Info_SetValueForStarKey (svs.info, "*cheats", "", MAX_SERVERINFO_STRING);
+		Info_SetValueForStarKey (svs.info, "*cheats", "", svs.info_size);
 	}
 
 
@@ -470,6 +543,13 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 #endif
 	PR_InitProg();
 
+#ifdef SV_HAS_CSQC
+	// after progs are loaded we know whether the mod is PR2 or PR1, and for
+	// PR1 the csprogs decide; recompute the csprogs keys and the extension.
+	SV_LoadCSQC();
+	SV_UpdateCSQCExtension();
+#endif
+
 	fofs_items2 = ED_FindFieldOffset ("items2"); // ZQ_ITEMS2 extension
 	fofs_maxspeed = ED_FindFieldOffset ("maxspeed");
 	fofs_gravity = ED_FindFieldOffset ("gravity");
@@ -480,6 +560,16 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	fofs_visibility = ED_FindFieldOffset ("visclients");
 	fofs_hide_players = ED_FindFieldOffset ("hideplayers");
 	fofs_teleported = ED_FindFieldOffset ("teleported");
+	// PR2 mods set xv.alpha through their own extension field call.
+#ifdef USE_PR2
+	fofs_alpha = sv_vm ? 0 : ED_FindFieldOffset("alpha");
+	fofs_traileffectnum = sv_vm ? 0 : ED_FindFieldOffset("traileffectnum");
+	fofs_emiteffectnum = sv_vm ? 0 : ED_FindFieldOffset("emiteffectnum");
+#else
+	fofs_alpha = ED_FindFieldOffset("alpha");
+	fofs_traileffectnum = ED_FindFieldOffset("traileffectnum");
+	fofs_emiteffectnum = ED_FindFieldOffset("emiteffectnum");
+#endif
 
 	fofs_client_time = ED_FindFieldOffset("client_time");
 	fofs_attack_finished = ED_FindFieldOffset("attack_finished");
@@ -562,6 +652,7 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	mod_UserCmd = ED_FindFunctionOffset ("UserCmd");
 	mod_localinfoChanged = ED_FindFunctionOffset ("localinfoChanged");
 	GE_ClientCommand = ED_FindFunctionOffset ("GE_ClientCommand");
+	mod_ParseClientCommand = ED_FindFunctionOffset ("SV_ParseClientCommand");
 	GE_PausedTic = ED_FindFunctionOffset ("GE_PausedTic");
 	GE_ShouldPause = ED_FindFunctionOffset ("GE_ShouldPause");
 
@@ -591,14 +682,7 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 			SV_Error ("CM_LoadMap: bad map");
 	}
 
-	{
-		extern cvar_t sv_extlimits, sv_bspversion;
-
-		sv.max_edicts = min(sv.max_edicts, (int)sv_maxedicts.value);
-		if (sv_extlimits.value == 0 || (sv_extlimits.value == 2 && sv_bspversion.value < 2)) {
-			sv.max_edicts = min(sv.max_edicts, MAX_EDICTS_SAFE);
-		}
-	}
+	sv.max_edicts = min(sv.max_edicts, SV_MapEdictCapacity(true));
 
 	SV_MVD_ConfigureMap();
 
@@ -674,14 +758,10 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		NQP_Reset ();
 	}
 
+#ifdef WITH_NQPROGS
 	if (pr_nqprogs)
-	{
-		// register the cvars that NetQuake provides for mod use
-		const char **var, *nqcvars[] = {"gamecfg", "scratch1", "scratch2", "scratch3", "scratch4",
-			"saved1", "saved2", "saved3", "saved4", "savedgamecfg", "temp1", NULL};
-		for (var = nqcvars; *var; var++)
-			Cvar_Create((char *)/*stupid const warning*/ *var, "0", 0);
-	}
+		PR1_RegisterNQCvars();
+#endif
 
 	// run the frame start qc function to let progs check cvars
 	if (!pr_nqprogs)
@@ -701,14 +781,14 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 		if (sv_loadentfiles_dir.string[0])
 		{
 			snprintf(ent_path, sizeof(ent_path), "maps/%s/%s.ent", sv_loadentfiles_dir.string, entityfile);
-			entitystring = (char *) FS_LoadHunkFile(ent_path, NULL);
+			entitystring = (char *) FS_LoadGameHunkFile(ent_path, NULL);
 		}
 
 		// try maps/ if not loaded yet.
 		if (!entitystring)
 		{
 			snprintf(ent_path, sizeof(ent_path), "maps/%s.ent", entityfile);
-			entitystring = (char *) FS_LoadHunkFile(ent_path, NULL);
+			entitystring = (char *) FS_LoadGameHunkFile(ent_path, NULL);
 		}
 
 		if (entitystring) {
@@ -761,7 +841,7 @@ void SV_SpawnServer(char *mapname, qbool devmap, char* entityfile, qbool loading
 	SV_CreateBaseline ();
 	sv.signon_buffer_size[sv.num_signon_buffers-1] = sv.signon.cursize;
 
-	Info_SetValueForKey (svs.info, "map", sv.mapname, MAX_SERVERINFO_STRING);
+	Info_SetValueForKey (svs.info, "map", sv.mapname, svs.info_size);
 
 	// calltimeofday.
 	{

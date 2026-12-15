@@ -29,7 +29,7 @@ typedef struct {
 	cmodel_t	*model;		// only for bsp models
 	vec3_t		mins, maxs;	// only for non-bsp models
 	int			info;		// for client or server to identify
-#if defined(FTE_PEXT_TRANS)
+#if defined(FTE_PEXT_TRANS) && !defined(SERVERONLY)
 	qbool		is_transparent;
 #endif
 } physent_t;
@@ -44,6 +44,12 @@ typedef enum {
 	PM_LOCK                 // server controls origin and view angles
 } pmtype_t;
 
+// playermove_t gamewater bits
+#define GAMEWATER_LEVEL	1
+#define GAMEWATER_TYPE	2
+// the game code moves the player on a ladder: the move adds no jump, friction or acceleration
+#define GAMEWATER_LADDER	4
+
 typedef struct {
 	// player state
 	vec3_t		origin;
@@ -54,6 +60,9 @@ typedef struct {
 	float		waterjumptime;
 	int			pm_type;
 
+#if defined(MVD_PEXT1_WEAPONPREDICTION) && !defined(SERVERONLY)
+	// weapon prediction state, mirrored from/into player_state_t for the
+	// local player only (see CL_PredictUsercmd)
 	int			weapon;
 	int			weapon_index;
 	int			weaponframe;
@@ -78,6 +87,7 @@ typedef struct {
 	short		ammo_cells;
 
 	float		t_width;
+#endif
 
 	// world state
 	int			numphysent;
@@ -85,6 +95,11 @@ typedef struct {
 
 	// input
 	usercmd_t	cmd;
+	// server only, 0 on the client: the move uses the game code's waterlevel and
+	// watertype below in place of the map's when the matching GAMEWATER_* bit is set
+	int			gamewater;
+	int			gamewaterlevel;
+	int			gamewatertype;
 
 	// results
 	int			numtouch;
@@ -114,7 +129,9 @@ typedef struct {
 	qbool	airstep;
 	qbool	pground; // NQ-style "onground" flag handling.
 	int     rampjump; // if set, all vertical velocity clipped by groundplane during jump frame.  If 0, only when falling (standard jumpfix)
+#ifndef SERVERONLY
 	int     safestrafe; // sv_safestrafe value from server
+#endif
 } movevars_t;
 
 extern int pmove_playeffects;
@@ -134,6 +151,8 @@ extern cvar_t cl_predict_buffer;
 extern movevars_t movevars;
 extern playermove_t pmove;
 
+#if defined(MVD_PEXT1_WEAPONPREDICTION) && !defined(SERVERONLY)
+// client_predflags values sent by the server
 #define PRDFL_MIDAIR	1
 #define PRDFL_COILGUN	2
 #define PRDFL_FORCEOFF	255
@@ -141,6 +160,7 @@ extern playermove_t pmove;
 qbool CL_PredictProjectilesEnabled(void);
 qbool CL_PredictWeaponSoundEnabled(void);
 qbool CL_PredictWeaponAnimationEnabled(void);
+#endif
 
 int PM_PlayerMove (void);
 
@@ -149,8 +169,10 @@ int PM_PointContents_AllBSPs (vec3_t p);
 void PM_CategorizePosition (void);
 qbool PM_TestPlayerPosition (vec3_t point);
 trace_t PM_PlayerTrace (vec3_t start, vec3_t end);
+#ifndef SERVERONLY
 trace_t PM_TraceLine (vec3_t start, vec3_t end);
 trace_t PM_TraceLineForVisibility(vec3_t start, vec3_t end);
+#endif
 
 #define MIN_STEP_NORMAL 0.7 // roughly 45 degrees
 
