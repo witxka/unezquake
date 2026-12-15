@@ -348,9 +348,13 @@ qbool VK_CreateDepthResources(void)
 
 static VkFormat VK_SelectWorldNormalsFormat(void)
 {
+	/* One RGBA8 texel: two octahedral normal bytes plus a 16-bit
+	 * depth/surface-type value.  The screen-space outline reads this
+	 * texture five times per output pixel, so this halves the captured
+	 * bytes compared with the old RGBA16F format while staying on the
+	 * regular float texture fetch path. */
 	static const VkFormat candidates[] = {
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		VK_FORMAT_R32G32B32A32_SFLOAT,
+		VK_FORMAT_R8G8B8A8_UNORM,
 	};
 	size_t i;
 

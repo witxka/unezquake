@@ -552,7 +552,7 @@ static qbool VK_CreateWorldNormalPipeline(void)
 	depthStencil.stencilTestEnable = VK_FALSE;
 
 	/* Colour attachment 0 matches the world pipeline; attachment 1 stores
-	 * the normal/depth capture and is written without blending. */
+	 * the packed normal/depth capture and is written without blending. */
 	VK_BlendingConfigure(&colorBlending, &blending[0], r_blendfunc_premultiplied_alpha);
 	memset(&blending[1], 0, sizeof(blending[1]));
 	blending[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |

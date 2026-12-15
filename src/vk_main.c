@@ -913,7 +913,8 @@ static void VK_RecordWorldOutline(VkCommandBuffer cmd)
 	constants.colour[2] = (float)gl_outline_color_world.color[2] / 255.0f;
 	constants.colour[3] = 1.0f;
 	constants.params[0] = 1.0f;
-	constants.params[1] = bound(1.0f, (float)gl_outline_world_depth_threshold.value, 16.0f);
+	constants.params[1] = bound(1.0f, (float)gl_outline_world_depth_threshold.value, 16.0f) *
+		(32767.0f / 255.0f) / vk_world_far_z;
 	constants.params[2] = bound(0.0f, (float)gl_outline_world_normal_threshold.value, 0.999f);
 	constants.params[3] = vk_world_far_z;
 
