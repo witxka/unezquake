@@ -56,24 +56,6 @@ if(ENABLE_LTO)
     message("-- Link Time Optimization: Enabled")
 endif()
 
-# ---------------------------------------------------------------------------
-# Architecture-tuned compilation (x86-64, non-MSVC)
-#
-# -march=native tells the compiler to target the machine the game is built
-# on.  On the current host that is the AMD Ryzen 7 9850X3D generation, so
-# the compiler enables its instruction sets (SSE4.1/4.2, AVX2, AVX-512)
-# and Zen-specific tuning; on other hosts it detects their chip instead.
-# Guarded by a compiler-flag check so non-x86 builds stay portable.
-if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    check_c_compiler_flag("-march=native" HAVE_MARCH_NATIVE)
-    if(HAVE_MARCH_NATIVE)
-        add_compile_options(
-                $<$<COMPILE_LANGUAGE:C>:-march=native>
-                $<$<COMPILE_LANGUAGE:CXX>:-march=native>
-        )
-    endif()
-endif()
-
 # MSVC is also set for clang-cl, which takes MSVC-style flags
 if(MSVC)
     add_compile_options(
