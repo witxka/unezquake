@@ -343,25 +343,26 @@ static qbool VK_CreateOutlinePipeline(void)
 	}
 
 	/* Alias outlines reuse the regular model vertex range; the vertex shader
-	 * extrudes it along the stored model-space normal. */
+	 * extrudes it along the model-space normal stored in the same interleaved
+	 * stream. */
 	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(vk_world_vertex_t);
+	bindingDescription.stride = sizeof(vk_world_normal_vertex_t);
 	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
 	attributeDescriptions[0].location = 0;
 	attributeDescriptions[0].binding = 0;
 	attributeDescriptions[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-	attributeDescriptions[0].offset = (uint32_t)offsetof(vk_world_vertex_t, position);
+	attributeDescriptions[0].offset = (uint32_t)offsetof(vk_world_normal_vertex_t, position);
 
 	attributeDescriptions[1].location = 1;
 	attributeDescriptions[1].binding = 0;
 	attributeDescriptions[1].format = VK_FORMAT_R32G32_SFLOAT;
-	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_world_vertex_t, texcoord);
+	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_world_normal_vertex_t, texcoord);
 
 	attributeDescriptions[2].location = 2;
 	attributeDescriptions[2].binding = 0;
 	attributeDescriptions[2].format = VK_FORMAT_R32G32B32_SFLOAT;
-	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_world_vertex_t, normal);
+	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_world_normal_vertex_t, normal);
 
 	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	vertexInputInfo.vertexBindingDescriptionCount = 1;
@@ -488,25 +489,25 @@ static qbool VK_CreateWorldNormalPipeline(void)
 		vk_options.worldNormalPipeline = VK_NULL_HANDLE;
 	}
 
-	/* Vertex input: vk_world_vertex_t (position + texcoord + normal) */
+	/* Vertex input: interleaved world capture vertex (position + texcoord + normal). */
 	bindingDescription.binding = 0;
-	bindingDescription.stride = sizeof(vk_world_vertex_t);
+	bindingDescription.stride = sizeof(vk_world_normal_vertex_t);
 	bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
 	attributeDescriptions[0].location = 0;
 	attributeDescriptions[0].binding = 0;
 	attributeDescriptions[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-	attributeDescriptions[0].offset = (uint32_t)offsetof(vk_world_vertex_t, position);
+	attributeDescriptions[0].offset = (uint32_t)offsetof(vk_world_normal_vertex_t, position);
 
 	attributeDescriptions[1].location = 1;
 	attributeDescriptions[1].binding = 0;
 	attributeDescriptions[1].format = VK_FORMAT_R32G32_SFLOAT;
-	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_world_vertex_t, texcoord);
+	attributeDescriptions[1].offset = (uint32_t)offsetof(vk_world_normal_vertex_t, texcoord);
 
 	attributeDescriptions[2].location = 2;
 	attributeDescriptions[2].binding = 0;
 	attributeDescriptions[2].format = VK_FORMAT_R32G32B32_SFLOAT;
-	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_world_vertex_t, normal);
+	attributeDescriptions[2].offset = (uint32_t)offsetof(vk_world_normal_vertex_t, normal);
 
 	vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	vertexInputInfo.vertexBindingDescriptionCount = 1;
@@ -638,6 +639,10 @@ qbool VK_CreateWorldPipeline(void)
 	if (vk_options.worldPipeline != VK_NULL_HANDLE) {
 		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
 		vk_options.worldPipeline = VK_NULL_HANDLE;
+	}
+	if (vk_options.worldAliasPipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldAliasPipeline, NULL);
+		vk_options.worldAliasPipeline = VK_NULL_HANDLE;
 	}
 	if (vk_options.outlinePipeline != VK_NULL_HANDLE) {
 		vkDestroyPipeline(vk_options.logicalDevice, vk_options.outlinePipeline, NULL);
@@ -800,9 +805,23 @@ qbool VK_CreateWorldPipeline(void)
 	pipelineInfo.subpass = 0;
 
 	result = vkCreateGraphicsPipelines(vk_options.logicalDevice, 0, 1, &pipelineInfo, NULL, &vk_options.worldPipeline);
+	if (result == VK_SUCCESS) {
+		/* Alias models keep the outline normal interleaved with the model
+		 * vertex so the opaque and outline passes each use one vertex stream. */
+		bindingDescription.stride = sizeof(vk_world_normal_vertex_t);
+		result = vkCreateGraphicsPipelines(vk_options.logicalDevice, 0, 1, &pipelineInfo, NULL, &vk_options.worldAliasPipeline);
+	}
 	vkDestroyShaderModule(vk_options.logicalDevice, vertShaderModule, NULL);
 	vkDestroyShaderModule(vk_options.logicalDevice, fragShaderModule, NULL);
 	if (result != VK_SUCCESS) {
+		if (vk_options.worldAliasPipeline != VK_NULL_HANDLE) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldAliasPipeline, NULL);
+			vk_options.worldAliasPipeline = VK_NULL_HANDLE;
+		}
+		if (vk_options.worldPipeline != VK_NULL_HANDLE) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
+			vk_options.worldPipeline = VK_NULL_HANDLE;
+		}
 		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
 		vk_options.worldPipelineLayout = VK_NULL_HANDLE;
 		return false;
@@ -812,6 +831,8 @@ qbool VK_CreateWorldPipeline(void)
 		Con_Printf("vulkan: failed to create outline pipeline\n");
 		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
 		vk_options.worldPipeline = VK_NULL_HANDLE;
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldAliasPipeline, NULL);
+		vk_options.worldAliasPipeline = VK_NULL_HANDLE;
 		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);
 		vk_options.worldPipelineLayout = VK_NULL_HANDLE;
 		return false;
@@ -821,6 +842,8 @@ qbool VK_CreateWorldPipeline(void)
 		Con_Printf("vulkan: failed to create world-normal pipeline\n");
 		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
 		vk_options.worldPipeline = VK_NULL_HANDLE;
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldAliasPipeline, NULL);
+		vk_options.worldAliasPipeline = VK_NULL_HANDLE;
 		vkDestroyPipeline(vk_options.logicalDevice, vk_options.outlinePipeline, NULL);
 		vk_options.outlinePipeline = VK_NULL_HANDLE;
 		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.worldPipelineLayout, NULL);

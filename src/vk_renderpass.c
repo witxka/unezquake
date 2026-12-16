@@ -108,6 +108,64 @@ static qbool VK_RenderPassCreateMain(void)
 	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[vk_renderpass_none]) == VK_SUCCESS;
 }
 
+/* Single-pass world + entities pass used when world outlines are off.  It is
+ * attachment-compatible with vk_renderpass_none, so the existing main
+ * framebuffers and pipelines can be reused without touching the capture
+ * attachment. */
+static qbool VK_RenderPassCreateMainClear(void)
+{
+	VkAttachmentDescription attachments[2];
+	VkAttachmentReference colorAttachmentRef;
+	VkAttachmentReference depthAttachmentRef;
+	VkSubpassDescription subpass;
+	VkRenderPassCreateInfo renderPassInfo;
+
+	VK_InitialiseStructure(attachments);
+	VK_InitialiseStructure(colorAttachmentRef);
+	VK_InitialiseStructure(depthAttachmentRef);
+
+	// Scene colour, cleared by this pass and presented afterwards.
+	attachments[0].format = vk_options.physicalDeviceSurfaceFormat.format;
+	attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+	colorAttachmentRef.attachment = 0;
+	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	// Depth, cleared and consumed within this same pass.
+	attachments[1].format = vk_options.depthFormat;
+	attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+	depthAttachmentRef.attachment = 1;
+	depthAttachmentRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+	VK_InitialiseStructure(subpass);
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colorAttachmentRef;
+	subpass.pDepthStencilAttachment = &depthAttachmentRef;
+
+	VK_InitialiseStructure(renderPassInfo);
+	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	renderPassInfo.attachmentCount = 2;
+	renderPassInfo.pAttachments = attachments;
+	renderPassInfo.subpassCount = 1;
+	renderPassInfo.pSubpasses = &subpass;
+
+	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[vk_renderpass_main_clear]) == VK_SUCCESS;
+}
+
 static qbool VK_RenderPassCreateWorldNormals(void)
 {
 	VkAttachmentDescription attachments[3];
@@ -207,6 +265,8 @@ qbool VK_RenderPassCreate(vk_renderpass_id id)
 	switch (id) {
 	case vk_renderpass_none:
 		return VK_RenderPassCreateMain();
+	case vk_renderpass_main_clear:
+		return VK_RenderPassCreateMainClear();
 	case vk_renderpass_world_normals:
 		return VK_RenderPassCreateWorldNormals();
 	default:

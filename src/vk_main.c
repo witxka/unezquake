@@ -55,6 +55,7 @@ static VkCommandBuffer vk_current_cmd;
 
 extern texture_t* R_TextureAnimation(entity_t* ent, texture_t* base);
 extern float R_FarPlaneZ(void);
+static qbool VK_WorldOutlineEnabled(void);
 
 typedef struct vk_world_draw_s {
 	texture_ref texture;
@@ -66,6 +67,9 @@ typedef struct vk_world_draw_s {
 static vk_world_vertex_t* vk_world_vertices;
 static size_t vk_world_vertex_count;
 static size_t vk_world_vertex_capacity;
+static vk_world_normal_vertex_t* vk_world_normal_vertices;
+static size_t vk_world_normal_vertex_capacity;
+static qbool vk_world_normals_needed;
 static vk_world_draw_t* vk_world_draws;
 static size_t vk_world_draw_count;
 static size_t vk_world_draw_capacity;
@@ -82,11 +86,13 @@ typedef struct vk_brush_draw_s {
 static vk_world_vertex_t* vk_brush_vertices;
 static size_t vk_brush_vertex_count;
 static size_t vk_brush_vertex_capacity;
+static vk_world_normal_vertex_t* vk_brush_normal_vertices;
+static size_t vk_brush_normal_vertex_capacity;
 static vk_brush_draw_t* vk_brush_draws;
 static size_t vk_brush_draw_count;
 static size_t vk_brush_draw_capacity;
 
-static void VK_BrushEmitTriangle(const float* v0, const float* v1, const float* v2, const float* normal)
+static inline void VK_BrushEmitTriangle(const float* v0, const float* v1, const float* v2)
 {
 	vk_world_vertex_t* out;
 
@@ -97,6 +103,27 @@ static void VK_BrushEmitTriangle(const float* v0, const float* v1, const float* 
 	}
 
 	out = vk_brush_vertices + vk_brush_vertex_count;
+	VectorCopy(v0, out[0].position);
+	VectorCopy(v1, out[1].position);
+	VectorCopy(v2, out[2].position);
+	out[0].texcoord[0] = v0[3]; out[0].texcoord[1] = v0[4];
+	out[1].texcoord[0] = v1[3]; out[1].texcoord[1] = v1[4];
+	out[2].texcoord[0] = v2[3]; out[2].texcoord[1] = v2[4];
+	vk_brush_vertex_count += 3;
+}
+
+static inline void VK_BrushEmitTriangleNormal(const float* v0, const float* v1, const float* v2, const float* normal)
+{
+	vk_world_normal_vertex_t* out;
+
+	if (vk_brush_vertex_count + 3 > vk_brush_normal_vertex_capacity) {
+		size_t new_capacity = max(vk_brush_normal_vertex_capacity * 2, 4096);
+		vk_brush_normal_vertices = Q_realloc(vk_brush_normal_vertices,
+			new_capacity * sizeof(vk_brush_normal_vertices[0]));
+		vk_brush_normal_vertex_capacity = new_capacity;
+	}
+
+	out = vk_brush_normal_vertices + vk_brush_vertex_count;
 	VectorCopy(v0, out[0].position);
 	VectorCopy(v1, out[1].position);
 	VectorCopy(v2, out[2].position);
@@ -157,21 +184,50 @@ typedef struct vk_alias_draw_s {
 static vk_world_vertex_t* vk_alias_vertices;
 static size_t vk_alias_vertex_count;
 static size_t vk_alias_vertex_capacity;
+static vk_world_normal_vertex_t* vk_alias_normal_vertices;
+static size_t vk_alias_normal_capacity;
+static qbool vk_alias_normals_needed;
 static vk_alias_draw_t* vk_alias_draws;
 static size_t vk_alias_draw_count;
 static size_t vk_alias_draw_capacity;
 
-static void VK_AliasEmitVertex(const float* position, const float* texcoord, const float* normal)
+static void VK_AliasEnsureVertexCapacity(void)
 {
-	vk_world_vertex_t* out;
-
 	if (vk_alias_vertex_count + 1 > vk_alias_vertex_capacity) {
 		size_t new_capacity = max(vk_alias_vertex_capacity * 2, 4096);
 		vk_alias_vertices = Q_realloc(vk_alias_vertices, new_capacity * sizeof(vk_alias_vertices[0]));
 		vk_alias_vertex_capacity = new_capacity;
 	}
+}
 
+static void VK_AliasEmitVertex(const float* position, const float* texcoord)
+{
+	vk_world_vertex_t* out;
+
+	VK_AliasEnsureVertexCapacity();
 	out = vk_alias_vertices + vk_alias_vertex_count++;
+	VectorCopy(position, out->position);
+	out->texcoord[0] = texcoord[0];
+	out->texcoord[1] = texcoord[1];
+}
+
+static void VK_AliasEnsureNormalVertexCapacity(void)
+{
+	if (vk_alias_vertex_count + 1 > vk_alias_normal_capacity) {
+		size_t new_capacity = max(vk_alias_normal_capacity * 2, 4096);
+
+		vk_alias_normal_vertices = Q_realloc(vk_alias_normal_vertices,
+			new_capacity * sizeof(vk_alias_normal_vertices[0]));
+		vk_alias_normal_capacity = new_capacity;
+	}
+}
+
+static void VK_AliasEmitVertexNormal(const float* position, const float* texcoord, const float* normal)
+{
+	vk_world_normal_vertex_t* out;
+
+	VK_AliasEnsureNormalVertexCapacity();
+	out = vk_alias_normal_vertices + vk_alias_vertex_count++;
 	VectorCopy(position, out->position);
 	out->texcoord[0] = texcoord[0];
 	out->texcoord[1] = texcoord[1];
@@ -194,7 +250,6 @@ static vk_alias_draw_t* VK_AliasAllocDraw(void)
 	}
 
 	draw = &vk_alias_draws[vk_alias_draw_count++];
-	memset(draw, 0, sizeof(*draw));
 	return draw;
 }
 
@@ -216,6 +271,9 @@ static void VK_AliasAddDraw(entity_t* ent, texture_ref texture, size_t first_ver
 	if (outline) {
 		draw->outline_style = *outline;
 	}
+	else {
+		memset(&draw->outline_style, 0, sizeof(draw->outline_style));
+	}
 }
 
 /* Outline passes are traversed before the opaque alias pass, so an outline
@@ -227,6 +285,8 @@ static void VK_AliasAddOutlineRequest(entity_t* ent, texture_ref texture, const 
 	vk_alias_draw_t* draw = VK_AliasAllocDraw();
 
 	draw->texture = texture;
+	draw->first_vertex = 0;
+	draw->vertex_count = 0;
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
 	draw->outline = true;
 	draw->outline_scale = scale;
@@ -240,6 +300,19 @@ static qbool VK_AliasHasOutlineRequest(const entity_t* ent)
 
 	for (i = 0; i < vk_alias_draw_count; ++i) {
 		if (vk_alias_draws[i].outline && vk_alias_draws[i].entity == ent) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static qbool VK_AliasAnyOutlineRequest(void)
+{
+	size_t i;
+
+	for (i = 0; i < vk_alias_draw_count; ++i) {
+		if (vk_alias_draws[i].outline) {
 			return true;
 		}
 	}
@@ -482,7 +555,7 @@ static void VK_WorldAddDraw(texture_ref texture, size_t first_vertex, int surfac
 	draw->surface_type = surface_type;
 }
 
-static void VK_WorldEmitTriangle(const float* v0, const float* v1, const float* v2, const float* normal)
+static inline void VK_WorldEmitTriangle(const float* v0, const float* v1, const float* v2)
 {
 	vk_world_vertex_t* out;
 
@@ -491,8 +564,29 @@ static void VK_WorldEmitTriangle(const float* v0, const float* v1, const float* 
 		vk_world_vertices = Q_realloc(vk_world_vertices, new_capacity * sizeof(vk_world_vertices[0]));
 		vk_world_vertex_capacity = new_capacity;
 	}
-
 	out = vk_world_vertices + vk_world_vertex_count;
+
+	VectorCopy(v0, out[0].position);
+	VectorCopy(v1, out[1].position);
+	VectorCopy(v2, out[2].position);
+
+	out[0].texcoord[0] = v0[3]; out[0].texcoord[1] = v0[4];
+	out[1].texcoord[0] = v1[3]; out[1].texcoord[1] = v1[4];
+	out[2].texcoord[0] = v2[3]; out[2].texcoord[1] = v2[4];
+
+	vk_world_vertex_count += 3;
+}
+
+static inline void VK_WorldEmitTriangleNormal(const float* v0, const float* v1, const float* v2, const float* normal)
+{
+	vk_world_normal_vertex_t* out;
+
+	if (vk_world_vertex_count + 3 > vk_world_normal_vertex_capacity) {
+		size_t new_capacity = max(vk_world_normal_vertex_capacity * 2, 4096);
+		vk_world_normal_vertices = Q_realloc(vk_world_normal_vertices, new_capacity * sizeof(vk_world_normal_vertices[0]));
+		vk_world_normal_vertex_capacity = new_capacity;
+	}
+	out = vk_world_normal_vertices + vk_world_vertex_count;
 
 	VectorCopy(v0, out[0].position);
 	VectorCopy(v1, out[1].position);
@@ -508,12 +602,27 @@ static void VK_WorldEmitTriangle(const float* v0, const float* v1, const float* 
 	vk_world_vertex_count += 3;
 }
 
-typedef void (*vk_triangle_emit_fn)(const float* v0, const float* v1, const float* v2, const float* normal);
+typedef void (*vk_triangle_emit_fn)(const float* v0, const float* v1, const float* v2);
+typedef void (*vk_triangle_emit_normal_fn)(const float* v0, const float* v1, const float* v2, const float* normal);
 
 /* World polygons are stored in triangle-strip order (see
  * R_BrushModelPolygonToTriangleStrip), so replay them as a strip rather than
  * fanning from vertex 0.  Fanning a strip reorder leaves triangular gaps. */
-static void VK_EmitPolygonTriangles(glpoly_t* poly, vk_triangle_emit_fn emit, const float* normal)
+static void VK_EmitPolygonTriangles(glpoly_t* poly, vk_triangle_emit_fn emit)
+{
+	int k;
+
+	for (k = 0; k + 2 < poly->numverts; ++k) {
+		if (k & 1) {
+			emit(poly->verts[k + 1], poly->verts[k], poly->verts[k + 2]);
+		}
+		else {
+			emit(poly->verts[k], poly->verts[k + 1], poly->verts[k + 2]);
+		}
+	}
+}
+
+static void VK_EmitPolygonTrianglesNormal(glpoly_t* poly, vk_triangle_emit_normal_fn emit, const float* normal)
 {
 	int k;
 
@@ -557,6 +666,8 @@ void VK_DrawWorld(void)
 	vk_alias_draw_count = 0;
 	vk_particle_vertex_count = 0;
 	vk_particle_draw_count = 0;
+	vk_world_normals_needed = VK_WorldOutlineEnabled();
+	vk_alias_normals_needed = vk_world_normals_needed;
 
 	if (!world || world->type != mod_brush) {
 		return;
@@ -566,24 +677,30 @@ void VK_DrawWorld(void)
 		msurface_t* surf = world->surfaces + world->firstmodelsurface + i;
 		texture_ref texture = VK_SurfaceTexture(surf);
 		size_t first_vertex = vk_world_vertex_count;
-		int surface_type;
+		int surface_type = 0;
 		glpoly_t* poly;
 
-		if (surf->flags & SURF_DRAWSKY) {
-			surface_type = TEXTURE_TURB_SKY;
+		if (vk_world_normals_needed) {
+			if (surf->flags & SURF_DRAWSKY) {
+				surface_type = TEXTURE_TURB_SKY;
+			}
+			else if (surf->flags & SURF_DRAWTURB) {
+				surface_type = surf->texinfo ? (surf->texinfo->texture->turbType & EZQ_SURFACE_TYPE) : 0;
+				if (!surface_type) {
+					surface_type = TEXTURE_TURB_OTHER;
+				}
+			}
 		}
-		else if (surf->flags & SURF_DRAWTURB) {
-			surface_type = surf->texinfo ? (surf->texinfo->texture->turbType & EZQ_SURFACE_TYPE) : 0;
-			if (!surface_type) {
-				surface_type = TEXTURE_TURB_OTHER;
+
+		if (vk_world_normals_needed) {
+			for (poly = surf->polys; poly; poly = poly->next) {
+				VK_EmitPolygonTrianglesNormal(poly, VK_WorldEmitTriangleNormal, surf->plane->normal);
 			}
 		}
 		else {
-			surface_type = 0;
-		}
-
-		for (poly = surf->polys; poly; poly = poly->next) {
-			VK_EmitPolygonTriangles(poly, VK_WorldEmitTriangle, surf->plane->normal);
+			for (poly = surf->polys; poly; poly = poly->next) {
+				VK_EmitPolygonTriangles(poly, VK_WorldEmitTriangle);
+			}
 		}
 
 		VK_WorldAddDraw(texture, first_vertex, surface_type);
@@ -592,7 +709,9 @@ void VK_DrawWorld(void)
 	/* R_MultiplyMatrix(lhs, rhs, target) computes target = rhs * lhs, so
 	 * pass modelview first to get projection * modelview. */
 	R_MultiplyMatrix(R_ModelviewMatrix(), R_ProjectionMatrix(), vk_world_mvp);
-	vk_world_far_z = R_FarPlaneZ();
+	if (vk_world_normals_needed) {
+		vk_world_far_z = R_FarPlaneZ();
+	}
 }
 
 void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
@@ -621,8 +740,15 @@ void VK_DrawBrushModel(entity_t* ent, qbool polygonOffset, qbool caustics)
 		first_vertex = vk_brush_vertex_count;
 
 		/* Draw the model's surfaces like the world path, but per entity. */
-		for (poly = surf->polys; poly; poly = poly->next) {
-			VK_EmitPolygonTriangles(poly, VK_BrushEmitTriangle, surf->plane->normal);
+		if (vk_world_normals_needed) {
+			for (poly = surf->polys; poly; poly = poly->next) {
+				VK_EmitPolygonTrianglesNormal(poly, VK_BrushEmitTriangleNormal, surf->plane->normal);
+			}
+		}
+		else {
+			for (poly = surf->polys; poly; poly = poly->next) {
+				VK_EmitPolygonTriangles(poly, VK_BrushEmitTriangle);
+			}
 		}
 
 		if (vk_brush_vertex_count == first_vertex) {
@@ -722,7 +848,15 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 		return;
 	}
 
-	{
+	/* All outline requests are recorded before the opaque pass, so once the
+	 * first opaque model is emitted the frame-wide layout is known.  When
+	 * any model has an outline, keep the outline normal in the same
+	 * interleaved stream as the regular alias vertices. */
+	if (!vk_alias_normals_needed) {
+		vk_alias_normals_needed = VK_AliasAnyOutlineRequest();
+	}
+
+	if (vk_alias_normals_needed) {
 		qbool needs_normals = VK_AliasHasOutlineRequest(ent);
 
 		for (i = 0; i < verts_per_pose; ++i) {
@@ -733,11 +867,21 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 			VectorInterpolate(v1->position, lerpfrac, v2->position, position);
 			if (needs_normals) {
 				VectorInterpolate(v1->normal, lerpfrac, v2->normal, normal);
-				VK_AliasEmitVertex(position, v1->texture_coords, normal);
 			}
 			else {
-				VK_AliasEmitVertex(position, v1->texture_coords, NULL);
+				VectorClear(normal);
 			}
+			VK_AliasEmitVertexNormal(position, v1->texture_coords, normal);
+		}
+	}
+	else {
+		for (i = 0; i < verts_per_pose; ++i) {
+			vbo_model_vert_t* v1 = &vbo[pose1 * verts_per_pose + i];
+			vbo_model_vert_t* v2 = &vbo[pose2 * verts_per_pose + i];
+			vec3_t position;
+
+			VectorInterpolate(v1->position, lerpfrac, v2->position, position);
+			VK_AliasEmitVertex(position, v1->texture_coords);
 		}
 	}
 
@@ -814,14 +958,98 @@ static qbool VK_WorldVertexBufferEnsure(VkDeviceSize size)
 	return VK_WorldVertexBufferCreate(max(size, 1024 * 1024));
 }
 
+static qbool VK_AliasNormalVertexBufferCreate(VkDeviceSize size)
+{
+	VkBufferCreateInfo bufferInfo = { 0 };
+	VkMemoryRequirements memRequirements;
+	VkPhysicalDeviceMemoryProperties memoryProperties;
+	VkMemoryAllocateInfo memAllocInfo = { 0 };
+	uint32_t i;
+
+	if (vk_options.aliasNormalVertexBuffer != VK_NULL_HANDLE) {
+		if (vk_options.aliasNormalVertexMapped) {
+			vkUnmapMemory(vk_options.logicalDevice, vk_options.aliasNormalVertexMemory);
+			vk_options.aliasNormalVertexMapped = NULL;
+		}
+		vkDestroyBuffer(vk_options.logicalDevice, vk_options.aliasNormalVertexBuffer, NULL);
+		vk_options.aliasNormalVertexBuffer = VK_NULL_HANDLE;
+	}
+	if (vk_options.aliasNormalVertexMemory != VK_NULL_HANDLE) {
+		vkFreeMemory(vk_options.logicalDevice, vk_options.aliasNormalVertexMemory, NULL);
+		vk_options.aliasNormalVertexMemory = VK_NULL_HANDLE;
+	}
+
+	bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bufferInfo.size = size;
+	bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(vk_options.logicalDevice, &bufferInfo, NULL, &vk_options.aliasNormalVertexBuffer) != VK_SUCCESS) {
+		return false;
+	}
+
+	vkGetBufferMemoryRequirements(vk_options.logicalDevice, vk_options.aliasNormalVertexBuffer, &memRequirements);
+	vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
+	for (i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+		if ((memRequirements.memoryTypeBits & (1u << i)) &&
+			(memoryProperties.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+			(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+			break;
+		}
+	}
+	if (i == memoryProperties.memoryTypeCount) {
+		i = 0;
+	}
+
+	memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	memAllocInfo.allocationSize = memRequirements.size;
+	memAllocInfo.memoryTypeIndex = i;
+	if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &vk_options.aliasNormalVertexMemory) != VK_SUCCESS) {
+		return false;
+	}
+	if (vkBindBufferMemory(vk_options.logicalDevice, vk_options.aliasNormalVertexBuffer, vk_options.aliasNormalVertexMemory, 0) != VK_SUCCESS) {
+		return false;
+	}
+	if (vkMapMemory(vk_options.logicalDevice, vk_options.aliasNormalVertexMemory, 0, VK_WHOLE_SIZE, 0, &vk_options.aliasNormalVertexMapped) != VK_SUCCESS) {
+		vk_options.aliasNormalVertexMapped = NULL;
+		return false;
+	}
+
+	vk_options.aliasNormalVertexCapacity = size;
+	return true;
+}
+
+static qbool VK_AliasNormalVertexBufferEnsure(VkDeviceSize size)
+{
+	if (vk_options.aliasNormalVertexBuffer != VK_NULL_HANDLE && vk_options.aliasNormalVertexCapacity >= size) {
+		return vk_options.aliasNormalVertexMapped != NULL;
+	}
+
+	return VK_AliasNormalVertexBufferCreate(max(size, 1024 * 1024));
+}
+
 static qbool VK_UploadWorldGeometry(void)
 {
-	VkDeviceSize world_bytes = vk_world_vertex_count * sizeof(vk_world_vertex_t);
-	VkDeviceSize brush_bytes = vk_brush_vertex_count * sizeof(vk_world_vertex_t);
-	VkDeviceSize alias_bytes = vk_alias_vertex_count * sizeof(vk_world_vertex_t);
+	VkDeviceSize world_bytes;
+	VkDeviceSize brush_bytes;
+	VkDeviceSize alias_bytes;
 	VkDeviceSize particle_bytes = vk_particle_vertex_count * sizeof(vk_particle_vertex_t);
-	VkDeviceSize particle_offset = world_bytes + brush_bytes + alias_bytes;
-	VkDeviceSize size = particle_offset + particle_bytes;
+	VkDeviceSize particle_offset;
+	VkDeviceSize size;
+
+	if (vk_world_normals_needed) {
+		/* Single interleaved position + texcoord + normal stream for the
+		 * capture pass and all entity draws. */
+		world_bytes = vk_world_vertex_count * sizeof(vk_world_normal_vertex_t);
+		brush_bytes = vk_brush_vertex_count * sizeof(vk_world_normal_vertex_t);
+		alias_bytes = vk_alias_vertex_count * sizeof(vk_world_normal_vertex_t);
+	}
+	else {
+		world_bytes = vk_world_vertex_count * sizeof(vk_world_vertex_t);
+		brush_bytes = vk_brush_vertex_count * sizeof(vk_world_vertex_t);
+		alias_bytes = (!vk_alias_normals_needed ? vk_alias_vertex_count : 0) * sizeof(vk_world_vertex_t);
+	}
+	particle_offset = world_bytes + brush_bytes + alias_bytes;
+	size = particle_offset + particle_bytes;
 
 	if (size == 0) {
 		return false;
@@ -830,17 +1058,38 @@ static qbool VK_UploadWorldGeometry(void)
 		return false;
 	}
 
-	if (world_bytes) {
-		memcpy(vk_options.worldVertexMapped, vk_world_vertices, world_bytes);
+	if (vk_world_normals_needed) {
+		if (world_bytes) {
+			memcpy(vk_options.worldVertexMapped, vk_world_normal_vertices, world_bytes);
+		}
+		if (brush_bytes) {
+			memcpy((byte*)vk_options.worldVertexMapped + world_bytes, vk_brush_normal_vertices, brush_bytes);
+		}
+		if (alias_bytes) {
+			memcpy((byte*)vk_options.worldVertexMapped + world_bytes + brush_bytes, vk_alias_normal_vertices, alias_bytes);
+		}
 	}
-	if (brush_bytes) {
-		memcpy((byte*)vk_options.worldVertexMapped + world_bytes, vk_brush_vertices, brush_bytes);
-	}
-	if (alias_bytes) {
-		memcpy((byte*)vk_options.worldVertexMapped + world_bytes + brush_bytes, vk_alias_vertices, alias_bytes);
+	else {
+		if (world_bytes) {
+			memcpy(vk_options.worldVertexMapped, vk_world_vertices, world_bytes);
+		}
+		if (brush_bytes) {
+			memcpy((byte*)vk_options.worldVertexMapped + world_bytes, vk_brush_vertices, brush_bytes);
+		}
+		if (alias_bytes) {
+			memcpy((byte*)vk_options.worldVertexMapped + world_bytes + brush_bytes, vk_alias_vertices, alias_bytes);
+		}
 	}
 	if (particle_bytes) {
 		memcpy((byte*)vk_options.worldVertexMapped + particle_offset, vk_particle_vertices, particle_bytes);
+	}
+
+	if (!vk_world_normals_needed && vk_alias_normals_needed && vk_alias_vertex_count) {
+		VkDeviceSize alias_normal_bytes = vk_alias_vertex_count * sizeof(vk_world_normal_vertex_t);
+
+		if (VK_AliasNormalVertexBufferEnsure(alias_normal_bytes)) {
+			memcpy(vk_options.aliasNormalVertexMapped, vk_alias_normal_vertices, alias_normal_bytes);
+		}
 	}
 
 	return true;
@@ -852,7 +1101,7 @@ static void VK_RecordWorldGeometry(VkCommandBuffer cmd)
 	VkDeviceSize offset = 0;
 	size_t i;
 
-	if (vk_options.worldNormalPipeline == VK_NULL_HANDLE || vk_world_draw_count == 0) {
+	if (vk_options.worldNormalPipeline == VK_NULL_HANDLE || vk_options.worldVertexBuffer == VK_NULL_HANDLE || vk_world_draw_count == 0) {
 		return;
 	}
 
@@ -930,13 +1179,13 @@ static void VK_RecordWorldOutline(VkCommandBuffer cmd)
  * last.  The shell is pushed out along the vertex normals and sits behind
  * the model surface, so drawing it after the model lets early-Z reject the
  * shell interior and only shade the rim, the way the GL renderer does. */
-static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline* boundPipeline)
+static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline opaquePipeline, uint32_t vertex_base, VkPipeline* boundPipeline)
 {
 	size_t i;
 
 	for (i = 0; i < vk_alias_draw_count; ++i) {
 		vk_alias_draw_t* draw = &vk_alias_draws[i];
-		uint32_t first_vertex = (uint32_t)(vk_world_vertex_count + vk_brush_vertex_count) + draw->first_vertex;
+		uint32_t first_vertex = vertex_base + draw->first_vertex;
 
 		if (draw->outline != outlines) {
 			continue;
@@ -970,12 +1219,12 @@ static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline*
 		else {
 			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(draw->texture);
 
-			if (!descriptorSet) {
+			if (opaquePipeline == VK_NULL_HANDLE || !descriptorSet) {
 				continue;
 			}
-			if (*boundPipeline != vk_options.worldPipeline) {
-				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
-				*boundPipeline = vk_options.worldPipeline;
+			if (*boundPipeline != opaquePipeline) {
+				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline);
+				*boundPipeline = opaquePipeline;
 			}
 			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
 				0, sizeof(draw->mvp), draw->mvp);
@@ -986,22 +1235,54 @@ static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline*
 	}
 }
 
-/* Brush models, alias models and particles; runs after the world outline so
- * entities cover the map edges, matching the GL pass order. */
-static void VK_RecordWorldEntities(VkCommandBuffer cmd)
+/* World, brush models, alias models and particles; when world_edge_outline
+ * is active the world was drawn by the capture pass so only entities and
+ * particles are recorded here.  Runs after the world outline so entities
+ * cover the map edges, matching the GL pass order. */
+static void VK_RecordWorldEntities(VkCommandBuffer cmd, qbool draw_world)
 {
 	VkDeviceSize offset = 0;
-	VkDeviceSize world_bytes = vk_world_vertex_count * sizeof(vk_world_vertex_t);
-	VkDeviceSize brush_bytes = vk_brush_vertex_count * sizeof(vk_world_vertex_t);
-	VkDeviceSize alias_bytes = vk_alias_vertex_count * sizeof(vk_world_vertex_t);
-	VkDeviceSize particle_offset = world_bytes + brush_bytes + alias_bytes;
+	VkDeviceSize world_bytes;
+	VkDeviceSize brush_bytes;
+	VkDeviceSize alias_bytes;
+	VkDeviceSize particle_offset;
+	VkPipeline entityPipeline;
 	size_t i;
 
-	if (vk_options.worldPipeline != VK_NULL_HANDLE) {
-		VkPipeline boundPipeline = vk_options.worldPipeline;
+	if (vk_world_normals_needed) {
+		world_bytes = vk_world_vertex_count * sizeof(vk_world_normal_vertex_t);
+		brush_bytes = vk_brush_vertex_count * sizeof(vk_world_normal_vertex_t);
+		alias_bytes = vk_alias_vertex_count * sizeof(vk_world_normal_vertex_t);
+		entityPipeline = vk_options.worldAliasPipeline;
+	}
+	else {
+		world_bytes = vk_world_vertex_count * sizeof(vk_world_vertex_t);
+		brush_bytes = vk_brush_vertex_count * sizeof(vk_world_vertex_t);
+		alias_bytes = (!vk_alias_normals_needed ? vk_alias_vertex_count : 0) * sizeof(vk_world_vertex_t);
+		entityPipeline = vk_options.worldPipeline;
+	}
+	particle_offset = world_bytes + brush_bytes + alias_bytes;
 
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipeline);
+	if (entityPipeline != VK_NULL_HANDLE && vk_options.worldVertexBuffer != VK_NULL_HANDLE) {
+		VkPipeline boundPipeline = entityPipeline;
+
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entityPipeline);
 		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
+
+		if (draw_world) {
+			for (i = 0; i < vk_world_draw_count; ++i) {
+				VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_world_draws[i].texture);
+
+				if (!descriptorSet) {
+					continue;
+				}
+				vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
+					0, sizeof(vk_world_mvp), vk_world_mvp);
+				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
+					0, 1, &descriptorSet, 0, NULL);
+				vkCmdDraw(cmd, vk_world_draws[i].vertex_count, 1, vk_world_draws[i].first_vertex, 0);
+			}
+		}
 
 		for (i = 0; i < vk_brush_draw_count; ++i) {
 			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_brush_draws[i].texture);
@@ -1017,8 +1298,25 @@ static void VK_RecordWorldEntities(VkCommandBuffer cmd)
 				vk_world_vertex_count + vk_brush_draws[i].first_vertex, 0);
 		}
 
-		VK_RecordAliasDraws(cmd, false, &boundPipeline);
-		VK_RecordAliasDraws(cmd, true, &boundPipeline);
+		if (vk_world_normals_needed) {
+			uint32_t alias_base = (uint32_t)(vk_world_vertex_count + vk_brush_vertex_count);
+
+			VK_RecordAliasDraws(cmd, false, vk_options.worldAliasPipeline, alias_base, &boundPipeline);
+			VK_RecordAliasDraws(cmd, true, vk_options.worldAliasPipeline, alias_base, &boundPipeline);
+		}
+		else if (vk_alias_normals_needed) {
+			if (vk_options.worldAliasPipeline != VK_NULL_HANDLE && vk_options.aliasNormalVertexBuffer != VK_NULL_HANDLE) {
+				VkDeviceSize aliasOffset = 0;
+
+				vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.aliasNormalVertexBuffer, &aliasOffset);
+				VK_RecordAliasDraws(cmd, false, vk_options.worldAliasPipeline, 0, &boundPipeline);
+				VK_RecordAliasDraws(cmd, true, vk_options.worldAliasPipeline, 0, &boundPipeline);
+			}
+		}
+		else {
+			VK_RecordAliasDraws(cmd, false, vk_options.worldPipeline,
+				(uint32_t)(vk_world_vertex_count + vk_brush_vertex_count), &boundPipeline);
+		}
 	}
 
 	if (vk_particle_vertex_count && vk_particle_draw_count) {
@@ -1384,10 +1682,10 @@ void VK_Present(void)
 	clearValues[2].color.float32[2] = 0.0f;
 	clearValues[2].color.float32[3] = 0.0f;
 
-	/* Pass A: world colour + world normal/depth capture.  The colour and
-	 * depth attachment contents carry over into the main pass; the normals
-	 * texture is consumed by the screen-space outline there. */
-	if (vk_options.worldFramebuffers && vk_options.worldNormalsImageView) {
+	if (VK_WorldOutlineEnabled()) {
+		/* Pass A: world colour + world normal/depth capture.  The colour and
+		 * depth attachment contents carry over into the main pass; the
+		 * normals texture is consumed by the screen-space outline there. */
 		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 		renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_world_normals);
 		renderPassInfo.framebuffer = vk_options.worldFramebuffers[imageIndex];
@@ -1399,21 +1697,37 @@ void VK_Present(void)
 		vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 		VK_RecordWorldGeometry(cmd);
 		vkCmdEndRenderPass(cmd);
+
+		/* Pass B: world outline, then brush/alias models, particles and the
+		 * HUD. */
+		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+		renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
+		renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
+		renderPassInfo.renderArea.offset.x = 0;
+		renderPassInfo.renderArea.offset.y = 0;
+		renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
+		renderPassInfo.clearValueCount = 0;
+		renderPassInfo.pClearValues = NULL;
+		vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+		VK_RecordWorldOutline(cmd);
+		VK_RecordWorldEntities(cmd, false);
 	}
+	else {
+		/* Single pass: clear colour/depth, draw the world without the MRT
+		 * capture, then models, particles and the HUD. */
+		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+		renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_main_clear);
+		renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
+		renderPassInfo.renderArea.offset.x = 0;
+		renderPassInfo.renderArea.offset.y = 0;
+		renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
+		renderPassInfo.clearValueCount = 2;
+		renderPassInfo.pClearValues = clearValues;
+		vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
-	/* Pass B: world outline, then brush/alias models, particles and the HUD. */
-	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
-	renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
-	renderPassInfo.renderArea.offset.x = 0;
-	renderPassInfo.renderArea.offset.y = 0;
-	renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
-	renderPassInfo.clearValueCount = 0;
-	renderPassInfo.pClearValues = NULL;
-	vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
-
-	VK_RecordWorldOutline(cmd);
-	VK_RecordWorldEntities(cmd);
+		VK_RecordWorldEntities(cmd, true);
+	}
 
 	if (vk_hud_draw_count > 0 && vk_options.hudVertexBuffer != VK_NULL_HANDLE) {
 		VkDeviceSize vertexOffset = 0;
@@ -1504,6 +1818,11 @@ qbool VK_Initialise(SDL_Window* window)
 		return false;
 	}
 
+	if (!VK_RenderPassCreate(vk_renderpass_main_clear)) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
 	if (!VK_RenderPassCreate(vk_renderpass_world_normals)) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
@@ -1579,6 +1898,10 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldPipeline, NULL);
 			vk_options.worldPipeline = VK_NULL_HANDLE;
 		}
+		if (vk_options.worldAliasPipeline) {
+			vkDestroyPipeline(vk_options.logicalDevice, vk_options.worldAliasPipeline, NULL);
+			vk_options.worldAliasPipeline = VK_NULL_HANDLE;
+		}
 		if (vk_options.outlinePipeline) {
 			vkDestroyPipeline(vk_options.logicalDevice, vk_options.outlinePipeline, NULL);
 			vk_options.outlinePipeline = VK_NULL_HANDLE;
@@ -1653,10 +1976,28 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 			vkFreeMemory(vk_options.logicalDevice, vk_options.worldVertexMemory, NULL);
 			vk_options.worldVertexMemory = VK_NULL_HANDLE;
 		}
+
+		if (vk_options.aliasNormalVertexMapped && vk_options.aliasNormalVertexMemory) {
+			vkUnmapMemory(vk_options.logicalDevice, vk_options.aliasNormalVertexMemory);
+		}
+		vk_options.aliasNormalVertexMapped = NULL;
+		if (vk_options.aliasNormalVertexBuffer) {
+			vkDestroyBuffer(vk_options.logicalDevice, vk_options.aliasNormalVertexBuffer, NULL);
+			vk_options.aliasNormalVertexBuffer = VK_NULL_HANDLE;
+		}
+		if (vk_options.aliasNormalVertexMemory) {
+			vkFreeMemory(vk_options.logicalDevice, vk_options.aliasNormalVertexMemory, NULL);
+			vk_options.aliasNormalVertexMemory = VK_NULL_HANDLE;
+		}
+
 		Q_free(vk_world_vertices);
 		vk_world_vertices = NULL;
 		vk_world_vertex_capacity = 0;
 		vk_world_vertex_count = 0;
+		Q_free(vk_world_normal_vertices);
+		vk_world_normal_vertices = NULL;
+		vk_world_normal_vertex_capacity = 0;
+		vk_world_normals_needed = false;
 		Q_free(vk_world_draws);
 		vk_world_draws = NULL;
 		vk_world_draw_capacity = 0;
@@ -1666,6 +2007,9 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		vk_brush_vertices = NULL;
 		vk_brush_vertex_capacity = 0;
 		vk_brush_vertex_count = 0;
+		Q_free(vk_brush_normal_vertices);
+		vk_brush_normal_vertices = NULL;
+		vk_brush_normal_vertex_capacity = 0;
 		Q_free(vk_brush_draws);
 		vk_brush_draws = NULL;
 		vk_brush_draw_capacity = 0;
@@ -1675,6 +2019,10 @@ void VK_Shutdown(r_shutdown_mode_t mode)
 		vk_alias_vertices = NULL;
 		vk_alias_vertex_capacity = 0;
 		vk_alias_vertex_count = 0;
+		Q_free(vk_alias_normal_vertices);
+		vk_alias_normal_vertices = NULL;
+		vk_alias_normal_capacity = 0;
+		vk_alias_normals_needed = false;
 		Q_free(vk_alias_draws);
 		vk_alias_draws = NULL;
 		vk_alias_draw_capacity = 0;

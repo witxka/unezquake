@@ -101,8 +101,11 @@ typedef struct vk_options_s {
 	VkDeviceMemory hudVertexMemory;
 	void* hudVertexMapped;
 
-	/* 3D world pipeline + per-frame vertex staging buffer (WIP) */
+	/* 3D world pipeline + per-frame vertex staging buffer (WIP).
+	 * worldPipeline consumes compact position+texcoord vertices;
+	 * worldAliasPipeline consumes interleaved vertices with a normal. */
 	VkPipeline worldPipeline;
+	VkPipeline worldAliasPipeline;
 	VkPipeline outlinePipeline;
 	VkPipeline worldNormalPipeline;
 	VkPipelineLayout worldPipelineLayout;
@@ -112,6 +115,14 @@ typedef struct vk_options_s {
 	VkDeviceMemory worldVertexMemory;
 	void* worldVertexMapped;
 	VkDeviceSize worldVertexCapacity;
+
+	/* Interleaved position + texcoord + normal alias stream used when model
+	 * outlines are active but world outlines (and their shared interleaved
+	 * stream) are not.  Not allocated or uploaded otherwise. */
+	VkBuffer aliasNormalVertexBuffer;
+	VkDeviceMemory aliasNormalVertexMemory;
+	void* aliasNormalVertexMapped;
+	VkDeviceSize aliasNormalVertexCapacity;
 
 	/* World normal/depth capture and screen-space edge outline
 	 * (gl_outline & 2).  The capture is an MRT attachment of the first
@@ -160,14 +171,20 @@ typedef struct vk_hud_draw_s {
 	uint32_t vertex_count;
 } vk_hud_draw_t;
 
-// 3D world vertex: world-space position + diffuse texture coordinates +
-// surface normal (used by the world-outline capture pass).
+// 3D world vertex: world-space position + diffuse texture coordinates
 // (lightmap sampling is not wired up yet)
 typedef struct vk_world_vertex_s {
 	float position[3];
 	float texcoord[2];
-	float normal[3];
 } vk_world_vertex_t;
+
+// Interleaved position + texcoord + normal vertex used by the world-outline
+// capture pass and by alias models when model outlines are active.
+typedef struct vk_world_normal_vertex_s {
+	float position[3];
+	float texcoord[2];
+	float normal[3];
+} vk_world_normal_vertex_t;
 
 // 3D sprite/particle vertex: position + texture coords + per-vertex colour
 typedef struct vk_particle_vertex_s {
@@ -245,6 +262,7 @@ qbool VK_CreateGraphicsPipelines(void);
 // vk_renderpass.c
 typedef enum {
 	vk_renderpass_none,
+	vk_renderpass_main_clear,
 	vk_renderpass_world_normals,
 
 	vk_renderpass_count
