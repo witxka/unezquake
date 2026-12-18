@@ -55,6 +55,11 @@ static VkCommandBuffer vk_current_cmd;
 
 extern texture_t* R_TextureAnimation(entity_t* ent, texture_t* base);
 extern float R_FarPlaneZ(void);
+extern qbool R_OldGammaBehaviour(void);
+extern cvar_t gl_clear;
+extern cvar_t vid_software_palette;
+extern float clearColor[3];
+extern float vid_gamma;
 static qbool VK_WorldOutlineEnabled(void);
 
 typedef struct vk_world_draw_s {
@@ -1574,6 +1579,119 @@ qbool VK_CreateCommandBuffers(void)
 	return true;
 }
 
+/* Formats whose attachment writes encode linear values as sRGB. */
+static qbool VK_FormatIsSRGB(VkFormat format)
+{
+	return format == VK_FORMAT_B8G8R8A8_SRGB ||
+		format == VK_FORMAT_R8G8B8A8_SRGB ||
+		format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+/* Effective post-process gamma/contrast, matching GLM_PreRenderView and
+ * GLM/GLC_RenderFramebuffers.  Without vid_software_palette the GL renderer
+ * leaves gamma alone and applies contrast by drawing over the screen. */
+static void VK_PostProcessParameters(float* gamma, float* contrast)
+{
+	float g = bound(0.3f, v_gamma.value, 3.0f);
+	float c = bound(1.0f, v_contrast.value, 3.0f);
+
+	if (R_OldGammaBehaviour()) {
+		// The palette and textures already have vid_gamma baked in.
+		g /= vid_gamma;
+		c = (float)pow(c, vid_gamma);
+	}
+	if (!vid_software_palette.integer) {
+		g = 1.0f;
+	}
+
+	*gamma = g;
+	*contrast = c;
+}
+
+static qbool VK_PostProcessEnabled(void)
+{
+	float gamma, contrast;
+
+	if (!vk_options.postProcessAvailable || vk_options.postProcessPipeline == VK_NULL_HANDLE ||
+		vk_options.postProcessDescriptorSet == VK_NULL_HANDLE ||
+		vk_options.postProcessPresentFramebuffers == NULL) {
+		return false;
+	}
+
+	VK_PostProcessParameters(&gamma, &contrast);
+	return fabsf(gamma - 1.0f) > 0.0001f || fabsf(contrast - 1.0f) > 0.0001f;
+}
+
+/* GL clear colours are display-space values.  An sRGB attachment encodes
+ * Vulkan clear colour values on write (they are treated as linear), so decode
+ * them first to keep the stored bytes identical to GL. */
+static float VK_DisplayToLinear(float value)
+{
+	value = bound(0.0f, value, 1.0f);
+	return value <= 0.04045f ? value / 12.92f : (float)pow((value + 0.055) / 1.055, 2.4);
+}
+
+/* Clear colour matching R_Clear: gl_clear uses the fog colour when fog is
+ * rendered, otherwise gl_clearColor; contrast clears use gl_clearColor. */
+static void VK_ClearColour(float* colour)
+{
+	if (gl_clear.integer) {
+		if (r_refdef2.fog_render) {
+			colour[0] = r_refdef2.fog_color[0];
+			colour[1] = r_refdef2.fog_color[1];
+			colour[2] = r_refdef2.fog_color[2];
+		}
+		else {
+			colour[0] = clearColor[0];
+			colour[1] = clearColor[1];
+			colour[2] = clearColor[2];
+		}
+	}
+	else if (v_contrast.value > 1.0f) {
+		colour[0] = clearColor[0];
+		colour[1] = clearColor[1];
+		colour[2] = clearColor[2];
+	}
+	else {
+		colour[0] = 0.0f;
+		colour[1] = 0.0f;
+		colour[2] = 0.0f;
+	}
+	colour[3] = 1.0f;
+
+	if (VK_FormatIsSRGB(vk_options.physicalDeviceSurfaceFormat.format)) {
+		colour[0] = VK_DisplayToLinear(colour[0]);
+		colour[1] = VK_DisplayToLinear(colour[1]);
+		colour[2] = VK_DisplayToLinear(colour[2]);
+	}
+}
+
+static void VK_RecordHud(VkCommandBuffer cmd)
+{
+	uint32_t i;
+
+	if (vk_hud_draw_count > 0 && vk_options.hudVertexBuffer != VK_NULL_HANDLE) {
+		VkDeviceSize vertexOffset = 0;
+
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipeline);
+		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.hudVertexBuffer, &vertexOffset);
+
+		for (i = 0; i < vk_hud_draw_count; ++i) {
+			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_hud_draws[i].texture);
+
+			if (!descriptorSet) {
+				descriptorSet = VK_TextureDescriptorSet(null_texture_reference);
+			}
+			if (!descriptorSet) {
+				continue;
+			}
+
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipelineLayout, 0, 1, &descriptorSet, 0, NULL);
+			vkCmdDraw(cmd, vk_hud_draws[i].vertex_count, 1, vk_hud_draws[i].base_vertex, 0);
+		}
+	}
+}
+
 qbool VK_CreateFramebuffers(void)
 {
 	uint32_t i;
@@ -1629,6 +1747,65 @@ qbool VK_CreateFramebuffers(void)
 		}
 	}
 
+	/* Offscreen scene targets and post-process output targets.  These are
+	 * only used while gl_gamma/gl_contrast are non-default. */
+	if (vk_options.postProcessAvailable) {
+		if (!VK_RenderPassGet(vk_renderpass_offscreen_none) ||
+			!VK_RenderPassGet(vk_renderpass_offscreen_main_clear) ||
+			!VK_RenderPassGet(vk_renderpass_offscreen_world_normals) ||
+			!VK_RenderPassGet(vk_renderpass_present)) {
+			return false;
+		}
+
+		/* Scene without outlines: one pass clears colour/depth and draws
+		 * world, entities and HUD into the offscreen colour image. */
+		fbInfo.renderPass = VK_RenderPassGet(vk_renderpass_offscreen_main_clear);
+		fbInfo.attachmentCount = 2;
+		attachments[0] = vk_options.postProcessImageView;
+		attachments[1] = vk_options.depthImageView;
+		if (vkCreateFramebuffer(vk_options.logicalDevice, &fbInfo, NULL, &vk_options.postProcessClearFramebuffer) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create post-process clear framebuffer\n");
+			return false;
+		}
+
+		/* Scene with outlines: the second pass loads the offscreen colour
+		 * written by the world-normal capture pass. */
+		fbInfo.renderPass = VK_RenderPassGet(vk_renderpass_offscreen_none);
+		attachments[0] = vk_options.postProcessImageView;
+		attachments[1] = vk_options.depthImageView;
+		if (vkCreateFramebuffer(vk_options.logicalDevice, &fbInfo, NULL, &vk_options.postProcessSceneFramebuffer) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create post-process scene framebuffer\n");
+			return false;
+		}
+
+		/* World-normal capture pass: offscreen colour + depth + normals. */
+		fbInfo.renderPass = VK_RenderPassGet(vk_renderpass_offscreen_world_normals);
+		fbInfo.attachmentCount = 3;
+		attachments[0] = vk_options.postProcessImageView;
+		attachments[1] = vk_options.depthImageView;
+		attachments[2] = vk_options.worldNormalsImageView;
+		if (vkCreateFramebuffer(vk_options.logicalDevice, &fbInfo, NULL, &vk_options.postProcessWorldFramebuffer) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create post-process world framebuffer\n");
+			return false;
+		}
+
+		/* Post-process output: one framebuffer per swapchain image. */
+		Q_free(vk_options.postProcessPresentFramebuffers);
+		vk_options.postProcessPresentFramebuffers = Q_malloc(vk_options.swapChain.imageCount * sizeof(vk_options.postProcessPresentFramebuffers[0]));
+		memset(vk_options.postProcessPresentFramebuffers, 0,
+			vk_options.swapChain.imageCount * sizeof(vk_options.postProcessPresentFramebuffers[0]));
+
+		fbInfo.renderPass = VK_RenderPassGet(vk_renderpass_present);
+		fbInfo.attachmentCount = 1;
+		for (i = 0; i < vk_options.swapChain.imageCount; ++i) {
+			attachments[0] = vk_options.swapChain.imageViews[i];
+			if (vkCreateFramebuffer(vk_options.logicalDevice, &fbInfo, NULL, &vk_options.postProcessPresentFramebuffers[i]) != VK_SUCCESS) {
+				Con_Printf("vulkan: failed to create post-process present framebuffer %u\n", i);
+				return false;
+			}
+		}
+	}
+
 	return true;
 }
 
@@ -1636,7 +1813,6 @@ void VK_Present(void)
 {
 
 	uint32_t imageIndex = 0;
-	uint32_t i;
 	VkRenderPassBeginInfo renderPassInfo = { 0 };
 	VkClearValue clearValues[3] = { 0 };
 	VkSubmitInfo submitInfo = { 0 };
@@ -1671,10 +1847,7 @@ void VK_Present(void)
 
 	VK_UploadWorldGeometry();
 
-	clearValues[0].color.float32[0] = 0.0f;
-	clearValues[0].color.float32[1] = 0.0f;
-	clearValues[0].color.float32[2] = 0.0f;
-	clearValues[0].color.float32[3] = 1.0f;
+	VK_ClearColour(clearValues[0].color.float32);
 	clearValues[1].depthStencil.depth = 1.0f;
 	clearValues[1].depthStencil.stencil = 0;
 	clearValues[2].color.float32[0] = 0.0f;
@@ -1682,75 +1855,133 @@ void VK_Present(void)
 	clearValues[2].color.float32[2] = 0.0f;
 	clearValues[2].color.float32[3] = 0.0f;
 
-	if (VK_WorldOutlineEnabled()) {
-		/* Pass A: world colour + world normal/depth capture.  The colour and
-		 * depth attachment contents carry over into the main pass; the
-		 * normals texture is consumed by the screen-space outline there. */
+	{
+		qbool postProcess = VK_PostProcessEnabled();
+
 		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-		renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_world_normals);
-		renderPassInfo.framebuffer = vk_options.worldFramebuffers[imageIndex];
 		renderPassInfo.renderArea.offset.x = 0;
 		renderPassInfo.renderArea.offset.y = 0;
 		renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
-		renderPassInfo.clearValueCount = 3;
-		renderPassInfo.pClearValues = clearValues;
-		vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
-		VK_RecordWorldGeometry(cmd);
-		vkCmdEndRenderPass(cmd);
 
-		/* Pass B: world outline, then brush/alias models, particles and the
-		 * HUD. */
-		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-		renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
-		renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
-		renderPassInfo.renderArea.offset.x = 0;
-		renderPassInfo.renderArea.offset.y = 0;
-		renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
-		renderPassInfo.clearValueCount = 0;
-		renderPassInfo.pClearValues = NULL;
-		vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+		if (postProcess) {
+			VkImageMemoryBarrier barrier = { 0 };
 
-		VK_RecordWorldOutline(cmd);
-		VK_RecordWorldEntities(cmd, false);
-	}
-	else {
-		/* Single pass: clear colour/depth, draw the world without the MRT
-		 * capture, then models, particles and the HUD. */
-		renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-		renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_main_clear);
-		renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
-		renderPassInfo.renderArea.offset.x = 0;
-		renderPassInfo.renderArea.offset.y = 0;
-		renderPassInfo.renderArea.extent = vk_options.swapChain.imageSize;
-		renderPassInfo.clearValueCount = 2;
-		renderPassInfo.pClearValues = clearValues;
-		vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+			/* Wait for the previous post-process read before reusing the
+			 * offscreen target, then enter the attachment layout expected
+			 * by the offscreen scene passes. */
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.image = vk_options.postProcessImage;
+			barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			barrier.subresourceRange.levelCount = 1;
+			barrier.subresourceRange.layerCount = 1;
+			barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				0, 0, NULL, 0, NULL, 1, &barrier);
 
-		VK_RecordWorldEntities(cmd, true);
-	}
+			if (VK_WorldOutlineEnabled()) {
+				/* Offscreen pass A: world colour + normal/depth capture. */
+				renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_offscreen_world_normals);
+				renderPassInfo.framebuffer = vk_options.postProcessWorldFramebuffer;
+				renderPassInfo.clearValueCount = 3;
+				renderPassInfo.pClearValues = clearValues;
+				vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+				VK_RecordWorldGeometry(cmd);
+				vkCmdEndRenderPass(cmd);
 
-	if (vk_hud_draw_count > 0 && vk_options.hudVertexBuffer != VK_NULL_HANDLE) {
-		VkDeviceSize vertexOffset = 0;
-
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipeline);
-		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.hudVertexBuffer, &vertexOffset);
-
-		for (i = 0; i < vk_hud_draw_count; ++i) {
-			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_hud_draws[i].texture);
-
-			if (!descriptorSet) {
-				descriptorSet = VK_TextureDescriptorSet(null_texture_reference);
+				/* Offscreen pass B: outline, models, particles and HUD. */
+				renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_offscreen_none);
+				renderPassInfo.framebuffer = vk_options.postProcessSceneFramebuffer;
+				renderPassInfo.clearValueCount = 0;
+				renderPassInfo.pClearValues = NULL;
+				vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+				VK_RecordWorldOutline(cmd);
+				VK_RecordWorldEntities(cmd, false);
 			}
-			if (!descriptorSet) {
-				continue;
+			else {
+				/* Offscreen single scene pass: clear, world, models, particles. */
+				renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_offscreen_main_clear);
+				renderPassInfo.framebuffer = vk_options.postProcessClearFramebuffer;
+				renderPassInfo.clearValueCount = 2;
+				renderPassInfo.pClearValues = clearValues;
+				vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+				VK_RecordWorldEntities(cmd, true);
 			}
 
-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.hudImagePipelineLayout, 0, 1, &descriptorSet, 0, NULL);
-			vkCmdDraw(cmd, vk_hud_draws[i].vertex_count, 1, vk_hud_draws[i].base_vertex, 0);
+			VK_RecordHud(cmd);
+			vkCmdEndRenderPass(cmd);
+
+			/* Post-process the whole scene (including HUD) into the
+			 * swapchain image. */
+			{
+				float params[4] = { 0 };
+
+				VK_PostProcessParameters(&params[0], &params[1]);
+				params[2] = VK_FormatIsSRGB(vk_options.postProcessFormat) ? 1.0f : 0.0f;
+
+				renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_present);
+				renderPassInfo.framebuffer = vk_options.postProcessPresentFramebuffers[imageIndex];
+				renderPassInfo.clearValueCount = 0;
+				renderPassInfo.pClearValues = NULL;
+				vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.postProcessPipeline);
+				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.postProcessPipelineLayout,
+					0, 1, &vk_options.postProcessDescriptorSet, 0, NULL);
+				vkCmdPushConstants(cmd, vk_options.postProcessPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+					0, sizeof(params), params);
+				vkCmdDraw(cmd, 3, 1, 0, 0);
+
+				vkCmdEndRenderPass(cmd);
+			}
+		}
+		else if (VK_WorldOutlineEnabled()) {
+			/* Pass A: world colour + world normal/depth capture.  The colour and
+			 * depth attachment contents carry over into the main pass; the
+			 * normals texture is consumed by the screen-space outline there. */
+			renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_world_normals);
+			renderPassInfo.framebuffer = vk_options.worldFramebuffers[imageIndex];
+			renderPassInfo.clearValueCount = 3;
+			renderPassInfo.pClearValues = clearValues;
+			vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+			VK_RecordWorldGeometry(cmd);
+			vkCmdEndRenderPass(cmd);
+
+			/* Pass B: world outline, then brush/alias models, particles and the
+			 * HUD. */
+			renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_none);
+			renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
+			renderPassInfo.clearValueCount = 0;
+			renderPassInfo.pClearValues = NULL;
+			vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+			VK_RecordWorldOutline(cmd);
+			VK_RecordWorldEntities(cmd, false);
+
+			VK_RecordHud(cmd);
+			vkCmdEndRenderPass(cmd);
+		}
+		else {
+			/* Single pass: clear colour/depth, draw the world without the MRT
+			 * capture, then models, particles and the HUD. */
+			renderPassInfo.renderPass = VK_RenderPassGet(vk_renderpass_main_clear);
+			renderPassInfo.framebuffer = vk_options.swapChain.framebuffers[imageIndex];
+			renderPassInfo.clearValueCount = 2;
+			renderPassInfo.pClearValues = clearValues;
+			vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+			VK_RecordWorldEntities(cmd, true);
+
+			VK_RecordHud(cmd);
+			vkCmdEndRenderPass(cmd);
 		}
 	}
 
-	vkCmdEndRenderPass(cmd);
 	VK_CaptureRecord(cmd, imageIndex);
 	vkEndCommandBuffer(cmd);
 
@@ -1813,17 +2044,18 @@ qbool VK_Initialise(SDL_Window* window)
 		return false;
 	}
 
-	if (!VK_RenderPassCreate(vk_renderpass_none)) {
+	if (!VK_CreatePostProcessResources()) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
 
-	if (!VK_RenderPassCreate(vk_renderpass_main_clear)) {
-		VK_Shutdown(r_shutdown_full);
-		return false;
-	}
-
-	if (!VK_RenderPassCreate(vk_renderpass_world_normals)) {
+	if (!VK_RenderPassCreate(vk_renderpass_none) ||
+		!VK_RenderPassCreate(vk_renderpass_offscreen_none) ||
+		!VK_RenderPassCreate(vk_renderpass_main_clear) ||
+		!VK_RenderPassCreate(vk_renderpass_offscreen_main_clear) ||
+		!VK_RenderPassCreate(vk_renderpass_world_normals) ||
+		!VK_RenderPassCreate(vk_renderpass_offscreen_world_normals) ||
+		!VK_RenderPassCreate(vk_renderpass_present)) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
@@ -1834,6 +2066,11 @@ qbool VK_Initialise(SDL_Window* window)
 	}
 
 	if (!VK_CreateGraphicsPipelines()) {
+		VK_Shutdown(r_shutdown_full);
+		return false;
+	}
+
+	if (!VK_CreatePostProcessPipeline()) {
 		VK_Shutdown(r_shutdown_full);
 		return false;
 	}
@@ -1872,6 +2109,7 @@ qbool VK_Initialise(SDL_Window* window)
 void VK_Shutdown(r_shutdown_mode_t mode)
 {
 	if (mode != r_shutdown_reload) {
+		VK_DestroyPostProcessPipeline();
 		VK_DestroySwapChain();
 
 		if (vk_options.hudImagePipeline) {

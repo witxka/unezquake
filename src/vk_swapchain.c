@@ -156,6 +156,7 @@ void VK_DestroySwapChain(void)
 		vk_options.worldFramebuffers = NULL;
 	}
 
+	VK_DestroyPostProcessResources();
 	VK_DestroyWorldNormalsResources();
 	VK_DestroyDepthResources();
 

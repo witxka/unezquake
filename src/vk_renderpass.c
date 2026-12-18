@@ -30,7 +30,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 static VkRenderPass renderPasses[vk_renderpass_count];
 
-static qbool VK_RenderPassCreateMain(void)
+static qbool VK_RenderPassCreateMain(vk_renderpass_id id, qbool offscreen)
 {
 	VkAttachmentDescription attachments[2];
 	VkAttachmentReference colorAttachmentRef;
@@ -52,7 +52,7 @@ static qbool VK_RenderPassCreateMain(void)
 	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 	attachments[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	attachments[0].finalLayout = offscreen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
 	colorAttachmentRef.attachment = 0;
 	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -87,13 +87,14 @@ static qbool VK_RenderPassCreateMain(void)
 		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 	dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
-	// Make the rendered colour available for the transfer/present path.
+	// Make the rendered colour available for the transfer/present path, or
+	// for the post-process shader that samples the offscreen target.
 	dependencies[1].srcSubpass = 0;
 	dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
 	dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-	dependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	dependencies[1].dstStageMask = offscreen ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 	dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	dependencies[1].dstAccessMask = 0;
+	dependencies[1].dstAccessMask = offscreen ? VK_ACCESS_SHADER_READ_BIT : 0;
 	dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
 	VK_InitialiseStructure(renderPassInfo);
@@ -105,34 +106,38 @@ static qbool VK_RenderPassCreateMain(void)
 	renderPassInfo.dependencyCount = 2;
 	renderPassInfo.pDependencies = dependencies;
 
-	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[vk_renderpass_none]) == VK_SUCCESS;
+	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[id]) == VK_SUCCESS;
 }
 
 /* Single-pass world + entities pass used when world outlines are off.  It is
  * attachment-compatible with vk_renderpass_none, so the existing main
  * framebuffers and pipelines can be reused without touching the capture
  * attachment. */
-static qbool VK_RenderPassCreateMainClear(void)
+static qbool VK_RenderPassCreateMainClear(vk_renderpass_id id, qbool offscreen)
 {
 	VkAttachmentDescription attachments[2];
 	VkAttachmentReference colorAttachmentRef;
 	VkAttachmentReference depthAttachmentRef;
 	VkSubpassDescription subpass;
+	VkSubpassDependency dependency;
 	VkRenderPassCreateInfo renderPassInfo;
 
 	VK_InitialiseStructure(attachments);
 	VK_InitialiseStructure(colorAttachmentRef);
 	VK_InitialiseStructure(depthAttachmentRef);
+	VK_InitialiseStructure(dependency);
 
-	// Scene colour, cleared by this pass and presented afterwards.
+	// Scene colour, cleared by this pass and presented afterwards.  The
+	// offscreen variant starts from COLOR_ATTACHMENT_OPTIMAL because the
+	// command buffer inserts a barrier before beginning the pass.
 	attachments[0].format = vk_options.physicalDeviceSurfaceFormat.format;
 	attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
 	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	attachments[0].initialLayout = offscreen ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[0].finalLayout = offscreen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
 	colorAttachmentRef.attachment = 0;
 	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -163,10 +168,23 @@ static qbool VK_RenderPassCreateMainClear(void)
 	renderPassInfo.subpassCount = 1;
 	renderPassInfo.pSubpasses = &subpass;
 
-	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[vk_renderpass_main_clear]) == VK_SUCCESS;
+	if (offscreen) {
+		// Publish the colour to the post-process shader.
+		dependency.srcSubpass = 0;
+		dependency.dstSubpass = VK_SUBPASS_EXTERNAL;
+		dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		dependency.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		dependency.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		dependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+		renderPassInfo.dependencyCount = 1;
+		renderPassInfo.pDependencies = &dependency;
+	}
+
+	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[id]) == VK_SUCCESS;
 }
 
-static qbool VK_RenderPassCreateWorldNormals(void)
+static qbool VK_RenderPassCreateWorldNormals(vk_renderpass_id id, qbool offscreen)
 {
 	VkAttachmentDescription attachments[3];
 	VkAttachmentReference colorAttachmentRefs[2];
@@ -191,7 +209,7 @@ static qbool VK_RenderPassCreateWorldNormals(void)
 	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[0].initialLayout = offscreen ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
 	attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
 	colorAttachmentRefs[0].attachment = 0;
@@ -257,18 +275,79 @@ static qbool VK_RenderPassCreateWorldNormals(void)
 	renderPassInfo.dependencyCount = 2;
 	renderPassInfo.pDependencies = dependencies;
 
-	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[vk_renderpass_world_normals]) == VK_SUCCESS;
+	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[id]) == VK_SUCCESS;
+}
+
+/* Post-process output pass: a fullscreen triangle reads the offscreen scene
+ * colour and writes the final image to the swapchain. */
+static qbool VK_RenderPassCreatePresent(void)
+{
+	VkAttachmentDescription attachment;
+	VkAttachmentReference colorAttachmentRef;
+	VkSubpassDescription subpass;
+	VkSubpassDependency dependency;
+	VkRenderPassCreateInfo renderPassInfo;
+
+	VK_InitialiseStructure(attachment);
+	VK_InitialiseStructure(colorAttachmentRef);
+	VK_InitialiseStructure(subpass);
+	VK_InitialiseStructure(dependency);
+
+	attachment.format = vk_options.physicalDeviceSurfaceFormat.format;
+	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+	colorAttachmentRef.attachment = 0;
+	colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colorAttachmentRef;
+
+	// The scene passes have already published the offscreen colour; this
+	// makes that write visible to the post-process fragment shader.
+	dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+	dependency.dstSubpass = 0;
+	dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	dependency.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	dependency.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	dependency.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+	VK_InitialiseStructure(renderPassInfo);
+	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	renderPassInfo.attachmentCount = 1;
+	renderPassInfo.pAttachments = &attachment;
+	renderPassInfo.subpassCount = 1;
+	renderPassInfo.pSubpasses = &subpass;
+	renderPassInfo.dependencyCount = 1;
+	renderPassInfo.pDependencies = &dependency;
+
+	return vkCreateRenderPass(vk_options.logicalDevice, &renderPassInfo, NULL, &renderPasses[vk_renderpass_present]) == VK_SUCCESS;
 }
 
 qbool VK_RenderPassCreate(vk_renderpass_id id)
 {
 	switch (id) {
 	case vk_renderpass_none:
-		return VK_RenderPassCreateMain();
+		return VK_RenderPassCreateMain(id, false);
+	case vk_renderpass_offscreen_none:
+		return VK_RenderPassCreateMain(id, true);
 	case vk_renderpass_main_clear:
-		return VK_RenderPassCreateMainClear();
+		return VK_RenderPassCreateMainClear(id, false);
+	case vk_renderpass_offscreen_main_clear:
+		return VK_RenderPassCreateMainClear(id, true);
 	case vk_renderpass_world_normals:
-		return VK_RenderPassCreateWorldNormals();
+		return VK_RenderPassCreateWorldNormals(id, false);
+	case vk_renderpass_offscreen_world_normals:
+		return VK_RenderPassCreateWorldNormals(id, true);
+	case vk_renderpass_present:
+		return VK_RenderPassCreatePresent();
 	default:
 		return false;
 	}
@@ -528,6 +607,138 @@ qbool VK_CreateWorldNormalsResources(void)
 		return false;
 	}
 
+	return true;
+}
+
+void VK_DestroyPostProcessResources(void)
+{
+	if (vk_options.postProcessPresentFramebuffers) {
+		uint32_t i;
+
+		for (i = 0; i < (uint32_t)vk_options.swapChain.imageCount; ++i) {
+			if (vk_options.postProcessPresentFramebuffers[i] != VK_NULL_HANDLE) {
+				vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessPresentFramebuffers[i], NULL);
+			}
+		}
+		Q_free(vk_options.postProcessPresentFramebuffers);
+		vk_options.postProcessPresentFramebuffers = NULL;
+	}
+	if (vk_options.postProcessSceneFramebuffer != VK_NULL_HANDLE) {
+		vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessSceneFramebuffer, NULL);
+		vk_options.postProcessSceneFramebuffer = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessClearFramebuffer != VK_NULL_HANDLE) {
+		vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessClearFramebuffer, NULL);
+		vk_options.postProcessClearFramebuffer = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessWorldFramebuffer != VK_NULL_HANDLE) {
+		vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessWorldFramebuffer, NULL);
+		vk_options.postProcessWorldFramebuffer = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessImageView != VK_NULL_HANDLE) {
+		vkDestroyImageView(vk_options.logicalDevice, vk_options.postProcessImageView, NULL);
+		vk_options.postProcessImageView = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessImage != VK_NULL_HANDLE) {
+		vkDestroyImage(vk_options.logicalDevice, vk_options.postProcessImage, NULL);
+		vk_options.postProcessImage = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessMemory != VK_NULL_HANDLE) {
+		vkFreeMemory(vk_options.logicalDevice, vk_options.postProcessMemory, NULL);
+		vk_options.postProcessMemory = VK_NULL_HANDLE;
+	}
+	vk_options.postProcessFormat = VK_FORMAT_UNDEFINED;
+	vk_options.postProcessAvailable = false;
+}
+
+qbool VK_CreatePostProcessResources(void)
+{
+	VkFormat format = vk_options.physicalDeviceSurfaceFormat.format;
+	VkFormatProperties formatProperties;
+	VkImageCreateInfo imageInfo = { 0 };
+	VkMemoryRequirements memRequirements;
+	VkPhysicalDeviceMemoryProperties memoryProperties;
+	VkMemoryAllocateInfo memAllocInfo = { 0 };
+	VkImageViewCreateInfo viewInfo = { 0 };
+	uint32_t i;
+
+	if (vk_options.swapChain.imageSize.width == 0 || vk_options.swapChain.imageSize.height == 0) {
+		return false;
+	}
+
+	VK_DestroyPostProcessResources();
+
+	vkGetPhysicalDeviceFormatProperties(vk_options.physicalDevice, format, &formatProperties);
+	if (!(formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ||
+		!(formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+		Con_Printf("vulkan: gamma/contrast post-processing unavailable (surface format cannot be sampled)\n");
+		return true;
+	}
+
+	vk_options.postProcessFormat = format;
+
+	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	imageInfo.imageType = VK_IMAGE_TYPE_2D;
+	imageInfo.extent.width = vk_options.swapChain.imageSize.width;
+	imageInfo.extent.height = vk_options.swapChain.imageSize.height;
+	imageInfo.extent.depth = 1;
+	imageInfo.mipLevels = 1;
+	imageInfo.arrayLayers = 1;
+	imageInfo.format = format;
+	imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	if (vkCreateImage(vk_options.logicalDevice, &imageInfo, NULL, &vk_options.postProcessImage) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to create post-processing image\n");
+		VK_DestroyPostProcessResources();
+		return true;
+	}
+
+	vkGetImageMemoryRequirements(vk_options.logicalDevice, vk_options.postProcessImage, &memRequirements);
+	vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
+	for (i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+		if ((memRequirements.memoryTypeBits & (1u << i)) &&
+			(memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+			break;
+		}
+	}
+	if (i == memoryProperties.memoryTypeCount) {
+		i = 0;
+	}
+
+	memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	memAllocInfo.allocationSize = memRequirements.size;
+	memAllocInfo.memoryTypeIndex = i;
+	if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &vk_options.postProcessMemory) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to allocate post-processing image memory\n");
+		VK_DestroyPostProcessResources();
+		return true;
+	}
+	if (vkBindImageMemory(vk_options.logicalDevice, vk_options.postProcessImage, vk_options.postProcessMemory, 0) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to bind post-processing image memory\n");
+		VK_DestroyPostProcessResources();
+		return true;
+	}
+
+	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	viewInfo.image = vk_options.postProcessImage;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.format = format;
+	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	viewInfo.subresourceRange.baseMipLevel = 0;
+	viewInfo.subresourceRange.levelCount = 1;
+	viewInfo.subresourceRange.baseArrayLayer = 0;
+	viewInfo.subresourceRange.layerCount = 1;
+	if (vkCreateImageView(vk_options.logicalDevice, &viewInfo, NULL, &vk_options.postProcessImageView) != VK_SUCCESS) {
+		Con_Printf("vulkan: failed to create post-processing image view\n");
+		VK_DestroyPostProcessResources();
+		return true;
+	}
+
+	vk_options.postProcessAvailable = true;
 	return true;
 }
 

@@ -138,6 +138,25 @@ typedef struct vk_options_s {
 	VkDescriptorPool worldOutlineDescriptorPool;
 	VkDescriptorSet worldOutlineDescriptorSet;
 
+	/* Gamma/contrast post-processing.  While the effective values differ
+	 * from the defaults the scene is rendered into an offscreen colour
+	 * image and a fullscreen pass applies the correction before presenting;
+	 * otherwise the direct-to-swapchain path is used unchanged. */
+	VkFormat postProcessFormat;
+	VkImage postProcessImage;
+	VkDeviceMemory postProcessMemory;
+	VkImageView postProcessImageView;
+	VkFramebuffer postProcessSceneFramebuffer;
+	VkFramebuffer postProcessClearFramebuffer;
+	VkFramebuffer postProcessWorldFramebuffer;
+	VkFramebuffer* postProcessPresentFramebuffers;
+	VkPipeline postProcessPipeline;
+	VkPipelineLayout postProcessPipelineLayout;
+	VkDescriptorSetLayout postProcessSetLayout;
+	VkDescriptorPool postProcessDescriptorPool;
+	VkDescriptorSet postProcessDescriptorSet;
+	qbool postProcessAvailable;
+
 	/* 3D sprites/particles; share the world pipeline layout and texture set
 	 * layout, but need vertex colours and different blending/depth state. */
 	VkPipeline particlePipeline;
@@ -236,6 +255,8 @@ qbool VK_CreateGraphicsPipelines(void);
 qbool VK_CreateWorldPipeline(void);
 qbool VK_CreateWorldOutlinePipeline(void);
 qbool VK_CreateParticlePipelines(void);
+qbool VK_CreatePostProcessPipeline(void);
+void VK_DestroyPostProcessPipeline(void);
 
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);
@@ -265,6 +286,13 @@ typedef enum {
 	vk_renderpass_main_clear,
 	vk_renderpass_world_normals,
 
+	/* Attachment-compatible variants that leave the scene colour readable
+	 * for the gamma/contrast post-process pass. */
+	vk_renderpass_offscreen_none,
+	vk_renderpass_offscreen_main_clear,
+	vk_renderpass_offscreen_world_normals,
+	vk_renderpass_present,
+
 	vk_renderpass_count
 } vk_renderpass_id;
 qbool VK_RenderPassCreate(vk_renderpass_id id);
@@ -274,6 +302,8 @@ qbool VK_CreateDepthResources(void);
 void VK_DestroyDepthResources(void);
 qbool VK_CreateWorldNormalsResources(void);
 void VK_DestroyWorldNormalsResources(void);
+qbool VK_CreatePostProcessResources(void);
+void VK_DestroyPostProcessResources(void);
 
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);
