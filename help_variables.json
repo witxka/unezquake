@@ -23165,6 +23165,10 @@
         {
           "description": "OpenGL, GLSL-only (requires OpenGL 4.3 driver)",
           "name": "1"
+        },
+        {
+          "description": "Vulkan renderer.",
+          "name": "2"
         }
       ]
     },
