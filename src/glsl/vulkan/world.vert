@@ -6,6 +6,8 @@ layout(location = 1) in vec2 in_texcoord;
 
 layout(push_constant) uniform WorldConstants {
 	mat4 mvp;
+	vec4 colour;
+	vec4 params;       // x = mode (0 = texture, 1 = flat colour, 2 = tinted texture), y = sRGB target
 } world;
 
 layout(location = 0) out vec2 out_texcoord;

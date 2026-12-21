@@ -61,6 +61,7 @@ extern cvar_t vid_software_palette;
 extern float clearColor[3];
 extern float vid_gamma;
 static qbool VK_WorldOutlineEnabled(void);
+static qbool VK_FormatIsSRGB(VkFormat format);
 
 typedef struct vk_world_draw_s {
 	texture_ref texture;
@@ -175,11 +176,22 @@ typedef struct vk_alias_outline_constants_s {
 	float bottom_colour[4];
 } vk_alias_outline_constants_t;
 
+/* Mode values for the shared world/alias fragment shader.  World, brush
+ * and particle-compatible draws use plain texture sampling; custom alias
+ * models either tint the sampled texture or replace it with a flat colour. */
+enum {
+	vk_world_mode_texture = 0,
+	vk_world_mode_colour,
+	vk_world_mode_tinted
+};
+
 typedef struct vk_alias_draw_s {
 	texture_ref texture;
 	uint32_t first_vertex;
 	uint32_t vertex_count;
 	float mvp[16];
+	float colour[4];
+	float mode;
 	qbool outline;
 	float outline_scale;
 	entity_t* entity;      /* set on outline requests and their source draw */
@@ -258,7 +270,7 @@ static vk_alias_draw_t* VK_AliasAllocDraw(void)
 	return draw;
 }
 
-static void VK_AliasAddDraw(entity_t* ent, texture_ref texture, size_t first_vertex, const float* mvp, const vk_alias_outline_style_t* outline)
+static void VK_AliasAddDraw(entity_t* ent, texture_ref texture, size_t first_vertex, const float* mvp, const vk_alias_outline_style_t* outline, const float* colour, float mode)
 {
 	vk_alias_draw_t* draw;
 
@@ -271,6 +283,8 @@ static void VK_AliasAddDraw(entity_t* ent, texture_ref texture, size_t first_ver
 	draw->first_vertex = (uint32_t)first_vertex;
 	draw->vertex_count = (uint32_t)(vk_alias_vertex_count - first_vertex);
 	memcpy(draw->mvp, mvp, sizeof(draw->mvp));
+	memcpy(draw->colour, colour, sizeof(draw->colour));
+	draw->mode = mode;
 	draw->outline = (outline != NULL);
 	draw->entity = ent;
 	if (outline) {
@@ -297,6 +311,8 @@ static void VK_AliasAddOutlineRequest(entity_t* ent, texture_ref texture, const 
 	draw->outline_scale = scale;
 	draw->entity = ent;
 	draw->outline_style = *style;
+	draw->colour[0] = draw->colour[1] = draw->colour[2] = draw->colour[3] = 1.0f;
+	draw->mode = vk_world_mode_texture;
 }
 
 static qbool VK_AliasHasOutlineRequest(const entity_t* ent)
@@ -819,6 +835,8 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 	aliashdr_t* paliashdr;
 	vbo_model_vert_t* vbo;
 	float mvp[16];
+	float colour[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	float mode = vk_world_mode_texture;
 	size_t first_vertex;
 	int i;
 	int verts_per_pose;
@@ -853,6 +871,12 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 		return;
 	}
 
+	if (ent->custom_model) {
+		qbool invalidate_texture;
+
+		R_AliasModelColor(ent, colour, &invalidate_texture);
+		mode = invalidate_texture ? vk_world_mode_colour : vk_world_mode_tinted;
+	}
 	/* All outline requests are recorded before the opaque pass, so once the
 	 * first opaque model is emitted the frame-wide layout is known.  When
 	 * any model has an outline, keep the outline normal in the same
@@ -890,7 +914,7 @@ static void VK_DrawAliasFrame(entity_t* ent, model_t* model, int pose1, int pose
 		}
 	}
 
-	VK_AliasAddDraw(ent, texture, first_vertex, mvp, NULL);
+	VK_AliasAddDraw(ent, texture, first_vertex, mvp, NULL, colour, mode);
 	VK_AliasAttachOutline(ent, first_vertex, vk_alias_vertex_count - first_vertex);
 }
 
@@ -1100,6 +1124,21 @@ static qbool VK_UploadWorldGeometry(void)
 	return true;
 }
 
+/* Push constants shared by the world/alias fragment shader. */
+typedef struct vk_world_constants_s {
+	float mvp[16];
+	float colour[4];
+	float params[4];       /* x = vk_world_mode_* */
+} vk_world_constants_t;
+
+static void VK_WorldConstantsDefault(vk_world_constants_t* constants, const float* mvp)
+{
+	memcpy(constants->mvp, mvp, sizeof(constants->mvp));
+	constants->colour[0] = constants->colour[1] = constants->colour[2] = constants->colour[3] = 1.0f;
+	constants->params[0] = (float)vk_world_mode_texture;
+	constants->params[1] = constants->params[2] = constants->params[3] = 0.0f;
+}
+
 /* World geometry pass: colour + world normal/depth capture (gl_outline & 2). */
 static void VK_RecordWorldGeometry(VkCommandBuffer cmd)
 {
@@ -1223,6 +1262,7 @@ static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline 
 		}
 		else {
 			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(draw->texture);
+			vk_world_constants_t constants;
 
 			if (opaquePipeline == VK_NULL_HANDLE || !descriptorSet) {
 				continue;
@@ -1231,8 +1271,13 @@ static void VK_RecordAliasDraws(VkCommandBuffer cmd, qbool outlines, VkPipeline 
 				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline);
 				*boundPipeline = opaquePipeline;
 			}
-			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-				0, sizeof(draw->mvp), draw->mvp);
+			VK_WorldConstantsDefault(&constants, draw->mvp);
+			memcpy(constants.colour, draw->colour, sizeof(constants.colour));
+			constants.params[0] = draw->mode;
+			constants.params[1] = VK_FormatIsSRGB(vk_options.physicalDeviceSurfaceFormat.format) ? 1.0f : 0.0f;
+			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout,
+				VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof(constants), &constants);
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
 				0, 1, &descriptorSet, 0, NULL);
 			vkCmdDraw(cmd, draw->vertex_count, 1, first_vertex, 0);
@@ -1270,19 +1315,22 @@ static void VK_RecordWorldEntities(VkCommandBuffer cmd, qbool draw_world)
 
 	if (entityPipeline != VK_NULL_HANDLE && vk_options.worldVertexBuffer != VK_NULL_HANDLE) {
 		VkPipeline boundPipeline = entityPipeline;
+		vk_world_constants_t world_constants;
 
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entityPipeline);
 		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.worldVertexBuffer, &offset);
 
 		if (draw_world) {
+			VK_WorldConstantsDefault(&world_constants, vk_world_mvp);
 			for (i = 0; i < vk_world_draw_count; ++i) {
 				VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_world_draws[i].texture);
 
 				if (!descriptorSet) {
 					continue;
 				}
-				vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-					0, sizeof(vk_world_mvp), vk_world_mvp);
+				vkCmdPushConstants(cmd, vk_options.worldPipelineLayout,
+					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+					0, sizeof(world_constants), &world_constants);
 				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
 					0, 1, &descriptorSet, 0, NULL);
 				vkCmdDraw(cmd, vk_world_draws[i].vertex_count, 1, vk_world_draws[i].first_vertex, 0);
@@ -1291,12 +1339,15 @@ static void VK_RecordWorldEntities(VkCommandBuffer cmd, qbool draw_world)
 
 		for (i = 0; i < vk_brush_draw_count; ++i) {
 			VkDescriptorSet descriptorSet = VK_TextureDescriptorSet(vk_brush_draws[i].texture);
+			vk_world_constants_t constants;
 
 			if (!descriptorSet) {
 				continue;
 			}
-			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-				0, sizeof(vk_brush_draws[i].mvp), vk_brush_draws[i].mvp);
+			VK_WorldConstantsDefault(&constants, vk_brush_draws[i].mvp);
+			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout,
+				VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof(constants), &constants);
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
 				0, 1, &descriptorSet, 0, NULL);
 			vkCmdDraw(cmd, vk_brush_draws[i].vertex_count, 1,
@@ -1326,7 +1377,9 @@ static void VK_RecordWorldEntities(VkCommandBuffer cmd, qbool draw_world)
 
 	if (vk_particle_vertex_count && vk_particle_draw_count) {
 		VkPipeline boundPipeline = VK_NULL_HANDLE;
+		vk_world_constants_t constants;
 
+		VK_WorldConstantsDefault(&constants, vk_particle_mvp);
 		vkCmdBindVertexBuffers(cmd, 0, 1, &vk_options.worldVertexBuffer, &particle_offset);
 
 		for (i = 0; i < vk_particle_draw_count; ++i) {
@@ -1354,8 +1407,9 @@ static void VK_RecordWorldEntities(VkCommandBuffer cmd, qbool draw_world)
 				boundPipeline = pipeline;
 			}
 
-			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT,
-				0, sizeof(vk_particle_mvp), vk_particle_mvp);
+			vkCmdPushConstants(cmd, vk_options.worldPipelineLayout,
+				VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				0, sizeof(constants), &constants);
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_options.worldPipelineLayout,
 				0, 1, &descriptorSet, 0, NULL);
 			vkCmdDraw(cmd, vk_particle_draws[i].vertex_count, 1,
