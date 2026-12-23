@@ -170,6 +170,15 @@ static qbool VK_PhysicalDeviceSwapChainCompatible(VkPhysicalDevice device, VkSur
 				break;
 			}
 		}
+		if (i >= num_formats) {
+			for (i = 0; i < num_formats; ++i) {
+				if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM) {
+					preferred_format->colorSpace = formats[i].colorSpace;
+					preferred_format->format = VK_FORMAT_B8G8R8A8_UNORM;
+					break;
+				}
+			}
+		}
 
 		if (i >= num_formats) {
 			preferred_format->colorSpace = formats[0].colorSpace;
