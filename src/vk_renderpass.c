@@ -621,30 +621,41 @@ void VK_DestroyPostProcessResources(void)
 		Q_free(vk_options.postProcessPresentFramebuffers);
 		vk_options.postProcessPresentFramebuffers = NULL;
 	}
-	if (vk_options.postProcessSceneFramebuffer != VK_NULL_HANDLE) {
-		vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessSceneFramebuffer, NULL);
-		vk_options.postProcessSceneFramebuffer = VK_NULL_HANDLE;
+	if (vk_options.postProcessTargets) {
+		uint32_t i;
+
+		for (i = 0; i < vk_options.postProcessTargetCount; ++i) {
+			vk_post_process_target_t* target = &vk_options.postProcessTargets[i];
+
+			if (target->sceneFramebuffer != VK_NULL_HANDLE) {
+				vkDestroyFramebuffer(vk_options.logicalDevice, target->sceneFramebuffer, NULL);
+				target->sceneFramebuffer = VK_NULL_HANDLE;
+			}
+			if (target->clearFramebuffer != VK_NULL_HANDLE) {
+				vkDestroyFramebuffer(vk_options.logicalDevice, target->clearFramebuffer, NULL);
+				target->clearFramebuffer = VK_NULL_HANDLE;
+			}
+			if (target->worldFramebuffer != VK_NULL_HANDLE) {
+				vkDestroyFramebuffer(vk_options.logicalDevice, target->worldFramebuffer, NULL);
+				target->worldFramebuffer = VK_NULL_HANDLE;
+			}
+			if (target->imageView != VK_NULL_HANDLE) {
+				vkDestroyImageView(vk_options.logicalDevice, target->imageView, NULL);
+				target->imageView = VK_NULL_HANDLE;
+			}
+			if (target->image != VK_NULL_HANDLE) {
+				vkDestroyImage(vk_options.logicalDevice, target->image, NULL);
+				target->image = VK_NULL_HANDLE;
+			}
+			if (target->memory != VK_NULL_HANDLE) {
+				vkFreeMemory(vk_options.logicalDevice, target->memory, NULL);
+				target->memory = VK_NULL_HANDLE;
+			}
+		}
+		Q_free(vk_options.postProcessTargets);
+		vk_options.postProcessTargets = NULL;
 	}
-	if (vk_options.postProcessClearFramebuffer != VK_NULL_HANDLE) {
-		vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessClearFramebuffer, NULL);
-		vk_options.postProcessClearFramebuffer = VK_NULL_HANDLE;
-	}
-	if (vk_options.postProcessWorldFramebuffer != VK_NULL_HANDLE) {
-		vkDestroyFramebuffer(vk_options.logicalDevice, vk_options.postProcessWorldFramebuffer, NULL);
-		vk_options.postProcessWorldFramebuffer = VK_NULL_HANDLE;
-	}
-	if (vk_options.postProcessImageView != VK_NULL_HANDLE) {
-		vkDestroyImageView(vk_options.logicalDevice, vk_options.postProcessImageView, NULL);
-		vk_options.postProcessImageView = VK_NULL_HANDLE;
-	}
-	if (vk_options.postProcessImage != VK_NULL_HANDLE) {
-		vkDestroyImage(vk_options.logicalDevice, vk_options.postProcessImage, NULL);
-		vk_options.postProcessImage = VK_NULL_HANDLE;
-	}
-	if (vk_options.postProcessMemory != VK_NULL_HANDLE) {
-		vkFreeMemory(vk_options.logicalDevice, vk_options.postProcessMemory, NULL);
-		vk_options.postProcessMemory = VK_NULL_HANDLE;
-	}
+	vk_options.postProcessTargetCount = 0;
 	vk_options.postProcessFormat = VK_FORMAT_UNDEFINED;
 	vk_options.postProcessAvailable = false;
 }
@@ -660,7 +671,8 @@ qbool VK_CreatePostProcessResources(void)
 	VkImageViewCreateInfo viewInfo = { 0 };
 	uint32_t i;
 
-	if (vk_options.swapChain.imageSize.width == 0 || vk_options.swapChain.imageSize.height == 0) {
+	if (vk_options.swapChain.imageSize.width == 0 || vk_options.swapChain.imageSize.height == 0 ||
+		vk_options.swapChain.imageCount <= 0) {
 		return false;
 	}
 
@@ -674,6 +686,9 @@ qbool VK_CreatePostProcessResources(void)
 	}
 
 	vk_options.postProcessFormat = format;
+	vk_options.postProcessTargets = Q_malloc(vk_options.swapChain.imageCount * sizeof(vk_options.postProcessTargets[0]));
+	memset(vk_options.postProcessTargets, 0, vk_options.swapChain.imageCount * sizeof(vk_options.postProcessTargets[0]));
+	vk_options.postProcessTargetCount = vk_options.swapChain.imageCount;
 
 	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	imageInfo.imageType = VK_IMAGE_TYPE_2D;
@@ -689,40 +704,10 @@ qbool VK_CreatePostProcessResources(void)
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-	if (vkCreateImage(vk_options.logicalDevice, &imageInfo, NULL, &vk_options.postProcessImage) != VK_SUCCESS) {
-		Con_Printf("vulkan: failed to create post-processing image\n");
-		VK_DestroyPostProcessResources();
-		return true;
-	}
-
-	vkGetImageMemoryRequirements(vk_options.logicalDevice, vk_options.postProcessImage, &memRequirements);
-	vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
-	for (i = 0; i < memoryProperties.memoryTypeCount; ++i) {
-		if ((memRequirements.memoryTypeBits & (1u << i)) &&
-			(memoryProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-			break;
-		}
-	}
-	if (i == memoryProperties.memoryTypeCount) {
-		i = 0;
-	}
-
 	memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	memAllocInfo.allocationSize = memRequirements.size;
-	memAllocInfo.memoryTypeIndex = i;
-	if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &vk_options.postProcessMemory) != VK_SUCCESS) {
-		Con_Printf("vulkan: failed to allocate post-processing image memory\n");
-		VK_DestroyPostProcessResources();
-		return true;
-	}
-	if (vkBindImageMemory(vk_options.logicalDevice, vk_options.postProcessImage, vk_options.postProcessMemory, 0) != VK_SUCCESS) {
-		Con_Printf("vulkan: failed to bind post-processing image memory\n");
-		VK_DestroyPostProcessResources();
-		return true;
-	}
+	vkGetPhysicalDeviceMemoryProperties(vk_options.physicalDevice, &memoryProperties);
 
 	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	viewInfo.image = vk_options.postProcessImage;
 	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	viewInfo.format = format;
 	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -730,10 +715,49 @@ qbool VK_CreatePostProcessResources(void)
 	viewInfo.subresourceRange.levelCount = 1;
 	viewInfo.subresourceRange.baseArrayLayer = 0;
 	viewInfo.subresourceRange.layerCount = 1;
-	if (vkCreateImageView(vk_options.logicalDevice, &viewInfo, NULL, &vk_options.postProcessImageView) != VK_SUCCESS) {
-		Con_Printf("vulkan: failed to create post-processing image view\n");
-		VK_DestroyPostProcessResources();
-		return true;
+
+	for (i = 0; i < vk_options.postProcessTargetCount; ++i) {
+		vk_post_process_target_t* target = &vk_options.postProcessTargets[i];
+
+		if (vkCreateImage(vk_options.logicalDevice, &imageInfo, NULL, &target->image) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create post-processing image\n");
+			VK_DestroyPostProcessResources();
+			return true;
+		}
+
+		vkGetImageMemoryRequirements(vk_options.logicalDevice, target->image, &memRequirements);
+		{
+			uint32_t memoryType;
+			for (memoryType = 0; memoryType < memoryProperties.memoryTypeCount; ++memoryType) {
+				if ((memRequirements.memoryTypeBits & (1u << memoryType)) &&
+					(memoryProperties.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+					break;
+				}
+			}
+			if (memoryType == memoryProperties.memoryTypeCount) {
+				memoryType = 0;
+			}
+
+			memAllocInfo.allocationSize = memRequirements.size;
+			memAllocInfo.memoryTypeIndex = memoryType;
+		}
+		if (vkAllocateMemory(vk_options.logicalDevice, &memAllocInfo, NULL, &target->memory) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to allocate post-processing image memory\n");
+			VK_DestroyPostProcessResources();
+			return true;
+		}
+		if (vkBindImageMemory(vk_options.logicalDevice, target->image, target->memory, 0) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to bind post-processing image memory\n");
+			VK_DestroyPostProcessResources();
+			return true;
+		}
+
+		viewInfo.image = target->image;
+		if (vkCreateImageView(vk_options.logicalDevice, &viewInfo, NULL, &target->imageView) != VK_SUCCESS) {
+			Con_Printf("vulkan: failed to create post-processing image view\n");
+			VK_DestroyPostProcessResources();
+			return true;
+		}
 	}
 
 	vk_options.postProcessAvailable = true;

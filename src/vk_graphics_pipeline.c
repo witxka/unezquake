@@ -56,6 +56,8 @@ extern const unsigned char postprocess_vert_spv[];
 extern const unsigned int postprocess_vert_spv_len;
 extern const unsigned char postprocess_frag_spv[];
 extern const unsigned int postprocess_frag_spv_len;
+extern const unsigned char postprocess_comp_spv[];
+extern const unsigned int postprocess_comp_spv_len;
 
 qbool VK_CreateSampler(void)
 {
@@ -1227,11 +1229,12 @@ void VK_DestroyPostProcessPipeline(void)
 		vkDestroyDescriptorPool(vk_options.logicalDevice, vk_options.postProcessDescriptorPool, NULL);
 		vk_options.postProcessDescriptorPool = VK_NULL_HANDLE;
 	}
+	Q_free(vk_options.postProcessDescriptorSets);
+	vk_options.postProcessDescriptorSets = NULL;
 	if (vk_options.postProcessSetLayout != VK_NULL_HANDLE) {
 		vkDestroyDescriptorSetLayout(vk_options.logicalDevice, vk_options.postProcessSetLayout, NULL);
 		vk_options.postProcessSetLayout = VK_NULL_HANDLE;
 	}
-	vk_options.postProcessDescriptorSet = VK_NULL_HANDLE;
 }
 
 qbool VK_CreatePostProcessPipeline(void)
@@ -1261,8 +1264,11 @@ qbool VK_CreatePostProcessPipeline(void)
 	VkShaderModule vertShaderModule = VK_NULL_HANDLE, fragShaderModule = VK_NULL_HANDLE;
 	VkResult result;
 	qbool created = false;
+	uint32_t i;
 
-	if (!vk_options.postProcessAvailable || vk_options.postProcessImageView == VK_NULL_HANDLE) {
+	if (!vk_options.postProcessAvailable || vk_options.postProcessTargets == NULL ||
+		vk_options.postProcessTargetCount == 0 ||
+		vk_options.postProcessTargetCount != (uint32_t)vk_options.swapChain.imageCount) {
 		return true;
 	}
 	if (vk_options.hudSampler == VK_NULL_HANDLE || !VK_RenderPassGet(vk_renderpass_present)) {
@@ -1273,7 +1279,8 @@ qbool VK_CreatePostProcessPipeline(void)
 
 	VK_DestroyPostProcessPipeline();
 
-	/* Descriptor set: the offscreen scene colour, read with texelFetch. */
+	/* Descriptor sets: one per swapchain image so each offscreen scene
+	 * colour target can be read with texelFetch. */
 	setLayoutBinding.binding = 0;
 	setLayoutBinding.descriptorCount = 1;
 	setLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1286,34 +1293,41 @@ qbool VK_CreatePostProcessPipeline(void)
 	}
 
 	poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	poolSize.descriptorCount = 1;
+	poolSize.descriptorCount = vk_options.postProcessTargetCount;
 	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	poolInfo.maxSets = 1;
+	poolInfo.maxSets = vk_options.postProcessTargetCount;
 	poolInfo.poolSizeCount = 1;
 	poolInfo.pPoolSizes = &poolSize;
 	if (vkCreateDescriptorPool(vk_options.logicalDevice, &poolInfo, NULL, &vk_options.postProcessDescriptorPool) != VK_SUCCESS) {
 		goto fail;
 	}
 
+	vk_options.postProcessDescriptorSets = Q_malloc(vk_options.postProcessTargetCount * sizeof(vk_options.postProcessDescriptorSets[0]));
+	memset(vk_options.postProcessDescriptorSets, 0, vk_options.postProcessTargetCount * sizeof(vk_options.postProcessDescriptorSets[0]));
+
 	setAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	setAllocInfo.descriptorPool = vk_options.postProcessDescriptorPool;
 	setAllocInfo.descriptorSetCount = 1;
 	setAllocInfo.pSetLayouts = &vk_options.postProcessSetLayout;
-	if (vkAllocateDescriptorSets(vk_options.logicalDevice, &setAllocInfo, &vk_options.postProcessDescriptorSet) != VK_SUCCESS) {
-		goto fail;
+	for (i = 0; i < vk_options.postProcessTargetCount; ++i) {
+		if (vkAllocateDescriptorSets(vk_options.logicalDevice, &setAllocInfo, &vk_options.postProcessDescriptorSets[i]) != VK_SUCCESS) {
+			goto fail;
+		}
 	}
 
 	imageInfo.sampler = vk_options.hudSampler;
-	imageInfo.imageView = vk_options.postProcessImageView;
 	imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
 	writeInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	writeInfo.dstSet = vk_options.postProcessDescriptorSet;
 	writeInfo.dstBinding = 0;
 	writeInfo.descriptorCount = 1;
 	writeInfo.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writeInfo.pImageInfo = &imageInfo;
-	vkUpdateDescriptorSets(vk_options.logicalDevice, 1, &writeInfo, 0, NULL);
+	for (i = 0; i < vk_options.postProcessTargetCount; ++i) {
+		imageInfo.imageView = vk_options.postProcessTargets[i].imageView;
+		writeInfo.dstSet = vk_options.postProcessDescriptorSets[i];
+		vkUpdateDescriptorSets(vk_options.logicalDevice, 1, &writeInfo, 0, NULL);
+	}
 
 	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	pipelineLayoutInfo.setLayoutCount = 1;
@@ -1421,6 +1435,159 @@ fail:
 		vk_options.postProcessAvailable = false;
 		Con_Printf("vulkan: gamma/contrast post-processing unavailable (pipeline creation failed)\n");
 	}
+	return true;
+}
+
+void VK_DestroyPostProcessComputePipeline(void)
+{
+	if (vk_options.logicalDevice == VK_NULL_HANDLE) {
+		return;
+	}
+	if (vk_options.postProcessComputePipeline != VK_NULL_HANDLE) {
+		vkDestroyPipeline(vk_options.logicalDevice, vk_options.postProcessComputePipeline, NULL);
+		vk_options.postProcessComputePipeline = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessComputePipelineLayout != VK_NULL_HANDLE) {
+		vkDestroyPipelineLayout(vk_options.logicalDevice, vk_options.postProcessComputePipelineLayout, NULL);
+		vk_options.postProcessComputePipelineLayout = VK_NULL_HANDLE;
+	}
+	if (vk_options.postProcessComputeDescriptorPool != VK_NULL_HANDLE) {
+		vkDestroyDescriptorPool(vk_options.logicalDevice, vk_options.postProcessComputeDescriptorPool, NULL);
+		vk_options.postProcessComputeDescriptorPool = VK_NULL_HANDLE;
+	}
+	Q_free(vk_options.postProcessComputeDescriptorSets);
+	vk_options.postProcessComputeDescriptorSets = NULL;
+	if (vk_options.postProcessComputeSetLayout != VK_NULL_HANDLE) {
+		vkDestroyDescriptorSetLayout(vk_options.logicalDevice, vk_options.postProcessComputeSetLayout, NULL);
+		vk_options.postProcessComputeSetLayout = VK_NULL_HANDLE;
+	}
+	vk_options.postProcessComputeAvailable = false;
+}
+
+qbool VK_CreatePostProcessComputePipeline(void)
+{
+	VkDescriptorSetLayoutBinding setLayoutBinding = { 0 };
+	VkDescriptorSetLayoutCreateInfo setLayoutInfo = { 0 };
+	VkDescriptorPoolSize poolSize = { 0 };
+	VkDescriptorPoolCreateInfo poolInfo = { 0 };
+	VkDescriptorSetAllocateInfo setAllocInfo = { 0 };
+	VkDescriptorImageInfo imageInfo = { 0 };
+	VkWriteDescriptorSet writeInfo = { 0 };
+	VkPipelineLayoutCreateInfo pipelineLayoutInfo = { 0 };
+	VkPushConstantRange pushConstantRange = { 0 };
+	VkComputePipelineCreateInfo pipelineInfo = { 0 };
+	VkShaderModuleCreateInfo moduleInfo = { 0 };
+	VkShaderModule shaderModule = VK_NULL_HANDLE;
+	VkFormatProperties formatProperties;
+	VkPhysicalDeviceProperties properties;
+	VkResult result;
+	uint32_t i;
+
+	vk_options.postProcessComputeAvailable = false;
+	if (!vk_options.swapChain.storageUsage ||
+		vk_options.swapChain.imageCount <= 0 ||
+		vk_options.swapChain.imageViews == NULL) {
+		return true;
+	}
+	vkGetPhysicalDeviceFormatProperties(vk_options.physicalDevice,
+		vk_options.physicalDeviceSurfaceFormat.format, &formatProperties);
+	if (!(formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+		return true;
+	}
+	vkGetPhysicalDeviceProperties(vk_options.physicalDevice, &properties);
+	if (properties.limits.maxComputeWorkGroupInvocations < 512 ||
+		properties.limits.maxComputeWorkGroupSize[0] < 64 ||
+		properties.limits.maxComputeWorkGroupSize[1] < 8) {
+		return true;
+	}
+
+	VK_DestroyPostProcessComputePipeline();
+
+	setLayoutBinding.binding = 0;
+	setLayoutBinding.descriptorCount = 1;
+	setLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	setLayoutBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	setLayoutInfo.bindingCount = 1;
+	setLayoutInfo.pBindings = &setLayoutBinding;
+	if (vkCreateDescriptorSetLayout(vk_options.logicalDevice, &setLayoutInfo, NULL, &vk_options.postProcessComputeSetLayout) != VK_SUCCESS) {
+		goto fail;
+	}
+
+	poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	poolSize.descriptorCount = (uint32_t)vk_options.swapChain.imageCount;
+	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	poolInfo.maxSets = (uint32_t)vk_options.swapChain.imageCount;
+	poolInfo.poolSizeCount = 1;
+	poolInfo.pPoolSizes = &poolSize;
+	if (vkCreateDescriptorPool(vk_options.logicalDevice, &poolInfo, NULL, &vk_options.postProcessComputeDescriptorPool) != VK_SUCCESS) {
+		goto fail;
+	}
+
+	vk_options.postProcessComputeDescriptorSets = Q_malloc(vk_options.swapChain.imageCount * sizeof(vk_options.postProcessComputeDescriptorSets[0]));
+	memset(vk_options.postProcessComputeDescriptorSets, 0,
+		vk_options.swapChain.imageCount * sizeof(vk_options.postProcessComputeDescriptorSets[0]));
+	setAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	setAllocInfo.descriptorPool = vk_options.postProcessComputeDescriptorPool;
+	setAllocInfo.descriptorSetCount = 1;
+	setAllocInfo.pSetLayouts = &vk_options.postProcessComputeSetLayout;
+	for (i = 0; i < (uint32_t)vk_options.swapChain.imageCount; ++i) {
+		if (vkAllocateDescriptorSets(vk_options.logicalDevice, &setAllocInfo, &vk_options.postProcessComputeDescriptorSets[i]) != VK_SUCCESS) {
+			goto fail;
+		}
+	}
+
+	imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	writeInfo.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writeInfo.dstBinding = 0;
+	writeInfo.descriptorCount = 1;
+	writeInfo.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	writeInfo.pImageInfo = &imageInfo;
+	for (i = 0; i < (uint32_t)vk_options.swapChain.imageCount; ++i) {
+		imageInfo.imageView = vk_options.swapChain.imageViews[i];
+		writeInfo.dstSet = vk_options.postProcessComputeDescriptorSets[i];
+		vkUpdateDescriptorSets(vk_options.logicalDevice, 1, &writeInfo, 0, NULL);
+	}
+
+	pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipelineLayoutInfo.setLayoutCount = 1;
+	pipelineLayoutInfo.pSetLayouts = &vk_options.postProcessComputeSetLayout;
+	pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	pushConstantRange.offset = 0;
+	pushConstantRange.size = sizeof(float) * 4;
+	pipelineLayoutInfo.pushConstantRangeCount = 1;
+	pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+	if (vkCreatePipelineLayout(vk_options.logicalDevice, &pipelineLayoutInfo, NULL, &vk_options.postProcessComputePipelineLayout) != VK_SUCCESS) {
+		goto fail;
+	}
+
+	moduleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	moduleInfo.codeSize = postprocess_comp_spv_len;
+	moduleInfo.pCode = (const uint32_t*)postprocess_comp_spv;
+	if (vkCreateShaderModule(vk_options.logicalDevice, &moduleInfo, NULL, &shaderModule) != VK_SUCCESS) {
+		goto fail;
+	}
+
+	pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipelineInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipelineInfo.stage.module = shaderModule;
+	pipelineInfo.stage.pName = "main";
+	pipelineInfo.layout = vk_options.postProcessComputePipelineLayout;
+	result = vkCreateComputePipelines(vk_options.logicalDevice, VK_NULL_HANDLE, 1, &pipelineInfo, NULL,
+		&vk_options.postProcessComputePipeline);
+	vkDestroyShaderModule(vk_options.logicalDevice, shaderModule, NULL);
+	if (result != VK_SUCCESS) {
+		vk_options.postProcessComputePipeline = VK_NULL_HANDLE;
+		goto fail;
+	}
+
+	vk_options.postProcessComputeAvailable = true;
+	return true;
+
+fail:
+	VK_DestroyPostProcessComputePipeline();
+	Con_Printf("vulkan: compute gamma/contrast post-processing unavailable (pipeline creation failed)\n");
 	return true;
 }
 

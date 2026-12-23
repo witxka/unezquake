@@ -564,7 +564,7 @@ if(RENDERER_VULKAN)
     # Vulkan shaders: compile the embedded GLSL sources to SPIR-V with
     # glslangValidator at build time and embed the SPIR-V binaries.
     set(VULKAN_GLSL_DIR ${SOURCE_DIR}/glsl/vulkan)
-    file(GLOB VULKAN_GLSL_SOURCES ${VULKAN_GLSL_DIR}/*.vert ${VULKAN_GLSL_DIR}/*.frag)
+    file(GLOB VULKAN_GLSL_SOURCES ${VULKAN_GLSL_DIR}/*.vert ${VULKAN_GLSL_DIR}/*.frag ${VULKAN_GLSL_DIR}/*.comp)
     set(VULKAN_SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/vulkan_spirv)
     file(MAKE_DIRECTORY ${VULKAN_SPIRV_DIR})
 

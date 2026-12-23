@@ -1,0 +1,54 @@
+// In-place gamma/contrast correction on the swapchain image.  The scene is
+// rendered directly into the swapchain, then this compute shader reads and
+// rewrites each pixel without a second full-sized intermediate target.
+#version 450
+
+layout(local_size_x = 64, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D scene_image;
+
+layout(push_constant) uniform PostProcessConstants {
+	vec4 params; // x = gamma, y = contrast
+} postprocess;
+
+vec3 apply_postprocess(vec3 colour)
+{
+	colour = max(colour * postprocess.params.y, vec3(0.0));
+	if (abs(postprocess.params.x - 2.0) < 0.0001) {
+		colour = colour * colour;
+	}
+	else if (abs(postprocess.params.x - 1.0) < 0.0001) {
+		// identity gamma
+	}
+	else {
+		colour = pow(colour, vec3(postprocess.params.x));
+	}
+	colour = clamp(colour, vec3(0.0), vec3(1.0));
+
+	return colour;
+}
+
+void main()
+{
+	ivec2 size = imageSize(scene_image);
+	int x0 = int(gl_WorkGroupID.x) * 256 + int(gl_LocalInvocationID.x);
+	int y = int(gl_WorkGroupID.y) * 8 + int(gl_LocalInvocationID.y);
+
+	if (y >= size.y) {
+		return;
+	}
+
+	for (int i = 0; i < 4; ++i) {
+		int x = x0 + i * 64;
+
+		if (x >= size.x) {
+			break;
+		}
+
+		ivec2 coord = ivec2(x, y);
+		vec3 colour = imageLoad(scene_image, coord).rgb;
+
+		colour = apply_postprocess(colour);
+		imageStore(scene_image, coord, vec4(colour, 1.0));
+	}
+}

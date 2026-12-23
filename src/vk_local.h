@@ -61,6 +61,19 @@ void VK_DestroySwapChain(void);
 // vk_blending.c
 void VK_BlendingConfigure(VkPipelineColorBlendStateCreateInfo* info, VkPipelineColorBlendAttachmentState* blending, r_blendfunc_t func);
 
+// Per-swapchain-image offscreen scene target used by gamma/contrast
+// post-processing.  One target per swapchain image lets a frame's scene pass
+// run without waiting for an earlier frame's post-process read of the same
+// image.
+typedef struct vk_post_process_target_s {
+	VkImage image;
+	VkDeviceMemory memory;
+	VkImageView imageView;
+	VkFramebuffer sceneFramebuffer;
+	VkFramebuffer clearFramebuffer;
+	VkFramebuffer worldFramebuffer;
+} vk_post_process_target_t;
+
 // (common)
 typedef struct vk_options_s {
 	VkInstance instance;
@@ -85,6 +98,7 @@ typedef struct vk_options_s {
 		VkFramebuffer* framebuffers;
 		VkExtent2D imageSize;
 		int imageCount;
+		qbool storageUsage;
 	} swapChain;
 
 	VkCommandPool commandPool;
@@ -139,23 +153,27 @@ typedef struct vk_options_s {
 	VkDescriptorSet worldOutlineDescriptorSet;
 
 	/* Gamma/contrast post-processing.  While the effective values differ
-	 * from the defaults the scene is rendered into an offscreen colour
-	 * image and a fullscreen pass applies the correction before presenting;
-	 * otherwise the direct-to-swapchain path is used unchanged. */
+	 * from the defaults, non-sRGB surfaces that support storage images
+	 * apply the correction in place with a compute shader after rendering
+	 * directly to the swapchain; other surfaces fall back to rendering the
+	 * scene into per-swapchain-image offscreen colour targets and running a
+	 * fullscreen post-process pass into the swapchain. */
 	VkFormat postProcessFormat;
-	VkImage postProcessImage;
-	VkDeviceMemory postProcessMemory;
-	VkImageView postProcessImageView;
-	VkFramebuffer postProcessSceneFramebuffer;
-	VkFramebuffer postProcessClearFramebuffer;
-	VkFramebuffer postProcessWorldFramebuffer;
+	vk_post_process_target_t* postProcessTargets;
+	uint32_t postProcessTargetCount;
 	VkFramebuffer* postProcessPresentFramebuffers;
 	VkPipeline postProcessPipeline;
 	VkPipelineLayout postProcessPipelineLayout;
 	VkDescriptorSetLayout postProcessSetLayout;
 	VkDescriptorPool postProcessDescriptorPool;
-	VkDescriptorSet postProcessDescriptorSet;
+	VkDescriptorSet* postProcessDescriptorSets;
 	qbool postProcessAvailable;
+	VkPipeline postProcessComputePipeline;
+	VkPipelineLayout postProcessComputePipelineLayout;
+	VkDescriptorSetLayout postProcessComputeSetLayout;
+	VkDescriptorPool postProcessComputeDescriptorPool;
+	VkDescriptorSet* postProcessComputeDescriptorSets;
+	qbool postProcessComputeAvailable;
 
 	/* 3D sprites/particles; share the world pipeline layout and texture set
 	 * layout, but need vertex colours and different blending/depth state. */
@@ -257,6 +275,8 @@ qbool VK_CreateWorldOutlinePipeline(void);
 qbool VK_CreateParticlePipelines(void);
 qbool VK_CreatePostProcessPipeline(void);
 void VK_DestroyPostProcessPipeline(void);
+qbool VK_CreatePostProcessComputePipeline(void);
+void VK_DestroyPostProcessComputePipeline(void);
 
 // vk_main.c
 qbool VK_Initialise(SDL_Window* window);
