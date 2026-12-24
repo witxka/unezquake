@@ -29,7 +29,7 @@ jobs:
             container: null
           - product: unezQuake
             platform: macOS-arm64
-            os: macos-latest
+            os: macos-26-intel
             configurePreset: macos-arm64
             buildPreset: macos-arm64-release
             artifact: unezQuake.zip
@@ -37,7 +37,7 @@ jobs:
             container: null
           - product: unezQuake
             platform: macOS-x64
-            os: macos-latest
+            os: macos-26-intel
             configurePreset: macos-x64
             buildPreset: macos-x64-release
             artifact: unezQuake.zip
@@ -50,7 +50,7 @@ jobs:
             buildPreset: dynamic-release
             artifact: unezQuake-x86_64.AppImage
             cflags: "-march=nehalem"
-            packages: ["build-essential", "ca-certificates", "cmake", "curl", "file", "git", "libcurl4-openssl-dev", "libexpat1-dev", "libfreetype-dev", "libfuse3-dev", "libjansson-dev", "libjpeg-dev", "libminizip-dev", "libopus-dev", "libpcre2-dev", "libpng-dev", "libsdl2-2.0-0", "libsdl2-dev", "libsndfile1-dev", "libspeex-dev", "libspeexdsp-dev", "ninja-build", "unzip"]
+            packages: ["build-essential", "ca-certificates", "cmake", "curl", "file", "git", "libc-ares-dev", "libcurl4-openssl-dev", "libexpat1-dev", "libfreetype-dev", "libfuse3-dev", "libjansson-dev", "libjpeg-dev", "libminizip-dev", "libopus-dev", "libpcre2-dev", "libpng-dev", "libsdl3-0", "libsdl3-dev", "libsndfile1-dev", "libspeex-dev", "libspeexdsp-dev", "ninja-build", "unzip"]
             container:
               image: debian:testing
               options: --privileged
@@ -75,7 +75,7 @@ jobs:
             buildPreset: dynamic-release
             artifact: ezquakesv.tar
             cflags: "-march=nehalem"
-            packages: &linux-server-packages ["build-essential", "ca-certificates", "cmake", "git", "libcurl4-openssl-dev", "libminizip-dev", "libpcre2-dev", "ninja-build", "pkg-config", "zlib1g-dev"]
+            packages: &linux-server-packages ["build-essential", "ca-certificates", "cmake", "git", "libc-ares-dev", "libcurl4-openssl-dev", "libminizip-dev", "libpcre2-dev", "ninja-build", "pkg-config", "zlib1g-dev"]
             container: &linux-server-container
               image: debian:bookworm
           - product: ezquakesv
@@ -134,7 +134,7 @@ jobs:
 
     - name: Prepare macOS environment
       run: brew install -q ${{ join(matrix.packages, ' ') }}
-      if: matrix.os == 'macos-latest'
+      if: runner.os == 'macOS'
 
     - name: Check out code
       uses: actions/checkout@v7
@@ -184,7 +184,7 @@ jobs:
       uses: lukka/run-cmake@v10
       with:
         configurePreset: ${{ matrix.configurePreset }}
-        configurePresetAdditionalArgs: ${{ matrix.product == 'ezquakesv' && '["-DEZQUAKE_SERVER_ONLY=ON"]' || '[]' }}
+        configurePresetAdditionalArgs: ${{ matrix.product == 'ezquakesv' && '["-DCMAKE_COMPILE_WARNING_AS_ERROR=ON", "-DEZQUAKE_SERVER_ONLY=ON"]' || '["-DCMAKE_COMPILE_WARNING_AS_ERROR=ON"]' }}
         buildPreset: ${{ matrix.buildPreset }}
         buildPresetAdditionalArgs: ${{ matrix.product == 'ezquakesv' && '["--target", "ezquakesv"]' || '[]' }}
       env:
@@ -203,6 +203,7 @@ jobs:
         # Read package metadata for the target libraries instead of the build host.
         export PKG_CONFIG_LIBDIR="/usr/lib/$multiarch/pkgconfig:/usr/share/pkgconfig"
         cmake --preset "$CONFIGURE_PRESET" -DGIT_SUBMODULE=OFF \
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
           -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR="${CROSS_COMPILER%%-*}" \
           -DCMAKE_C_COMPILER="$CROSS_COMPILER" -DCMAKE_LIBRARY_PATH="/usr/lib/$multiarch"
         cmake --build --preset "$BUILD_PRESET" --target ezquakesv --parallel
@@ -222,7 +223,7 @@ jobs:
       run: |
         zip -r -9 unezQuake.zip unezQuake.app
       working-directory: build-${{ matrix.configurePreset }}/Release
-      if: matrix.product == 'unezQuake' && matrix.os == 'macos-latest'
+      if: matrix.product == 'unezQuake' && runner.os == 'macOS'
 
     - name: Preserve server executable bit
       if: matrix.product == 'ezquakesv' && runner.os != 'Windows'
@@ -271,7 +272,7 @@ jobs:
           PKG_RWHICH_DATABASE=no pkg install -y cmake-core curl git minizip ninja pcre2 pkgconf
         run: |
           git config --global --add safe.directory "$PWD"
-          cmake --preset server-only
+          cmake --preset server-only -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
           cmake --build --preset server-only-release --parallel
           tar -C build-server-only/Release -cf build-server-only/Release/ezquakesv.tar ezquakesv
 
@@ -287,7 +288,7 @@ jobs:
     needs: build
 
     name: "unezQuake-macOS-universal"
-    runs-on: macos-latest
+    runs-on: macos-26-intel
 
     steps:
     - name: Check out code

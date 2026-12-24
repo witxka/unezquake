@@ -51,6 +51,7 @@ mui_bool MUI_MenuIsOpen(void);
 void MUI_Command(const char *text);       // appended to the command buffer, newline added
 void MUI_PlaySound(const char *sample);
 void MUI_CloseMenu(void);                 // leave the menu (to the game or the console)
+mui_bool MUI_ReturnToExternalMenu(void);  // close a built-in page over MenuQC, if any
 void MUI_ToggleConsole(void);
 void MUI_Quit(void);                      // quits immediately, confirmation is up to the menu
 mui_bool MUI_ConfirmQuit(void);           // cl_confirmquit
@@ -121,9 +122,9 @@ typedef struct mui_browser_status_s {
 } mui_browser_status_t;
 
 void MUI_Browser_Status(mui_browser_status_t *out);
-// copies up to max servers, returns the number copied or -1 if the list is being rewritten by a refresh
+// Copies up to max servers from the client-owned view, including partial refresh results.
 int MUI_Browser_Snapshot(mui_server_t *out, int max);
-// full: also re-query the master servers; -1: refresh only if not done yet (first visit)
+// full: force source reloads; -1: open with the backend's sb_autoupdate policy.
 void MUI_Browser_Refresh(mui_bool full);
 void MUI_Browser_Join(const char *address);
 void MUI_Browser_Observe(const char *address);

@@ -31,6 +31,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #else
 #include "quakedef.h"
 #include "utils.h"
+#include "r_texture.h"
+#include "rulesets.h"
+#include "sha1.h"
+#include "menuqc.h"
 #endif
 #include "common.h"
 #include "hash.h"
@@ -58,6 +62,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 static void FS_RebuildFSHash(void);
+static qbool FS_HasSafePathComponents(const char *path);
 static void FS_RefreshFSCache_f(void);
 static void OnChange_fs_cache(cvar_t *var, char *value, qbool *cancel);
 #ifdef SERVERONLY
@@ -81,6 +86,7 @@ char	com_gamedir[MAX_OSPATH];    // c:/quake/qw
 char	com_basedir[MAX_OSPATH];	// c:/quake
 #ifdef SERVERONLY
 static const char com_homedir[] = "";
+static const char com_userdir[] = "";
 #else
 char	com_homedir[MAX_PATH];		// /home/ivan/.ezquake
 char	userdirfile[MAX_OSPATH] = {0};
@@ -112,10 +118,18 @@ static qbool FS_RemovePak (const char *pakfile);
 // To include pak3 support add this define
 //#define WITH_PK3
 
-hashtable_t *filesystemhash;
+// Only filesystemhash stores extended buckets. The hash table owns the
+// allocation and frees it through the address of the first member.
+typedef struct {
+	bucket_t bucket;
+	unsigned int flags;
+} fs_bucket_t;
+
+static hashtable_t *filesystemhash;
+static hashtable_t *fs_case_variants;
 qbool filesystemchanged = true;
-int fs_hash_dups;
-int fs_hash_files;
+static int fs_hash_dups;
+static int fs_hash_files;
 
 cvar_t fs_cache = {"fs_cache", "1", 0, OnChange_fs_cache};
 #ifndef SERVERONLY
@@ -123,7 +137,7 @@ static cvar_t fs_savegame_home = { "fs_savegame_home", "1" };
 #endif
 
 static void FS_CreatePathRelative(const char *pname, int relativeto);
-static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache);
+static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache, qbool regular_only, const fs_bucket_t *known_entry);
 static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
                                    qbool use_cache, const char **search_path);
 void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *parm);
@@ -426,15 +440,48 @@ byte *FS_LoadGameHeapFile(const char *path, int *len)
 	return FS_LoadFile(FS_OpenVFS(path, "rb", FS_GAME), path, FS_LOAD_HEAP, len);
 }
 
+// refused, when given, is set when the only copy found is in a map package.
+vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, qbool *refused)
+{
+	const char *found = NULL;
+	// Configs may be added outside the engine while the file cache is active.
+	vfsfile_t *vf = FS_OpenVFSInternal(path, "rb", FS_GAME, false, &found);
+
+	if (refused) {
+		*refused = false;
+	}
+
+#ifndef SERVERONLY
+	// A map package comes from the server and is searched last, so a config
+	// found in it is installed nowhere and must not be executed.
+	if (vf && FS_MapPackage_IsHandle(found)) {
+		VFS_CLOSE(vf);
+		if (refused) {
+			*refused = true;
+		}
+		return NULL;
+	}
+#endif
+
+	if (vf && search_path) {
+		*search_path = found;
+	}
+	return vf;
+}
+
 vfsfile_t *FS_OpenGameConfig(const char *path, const char **search_path)
 {
-	// Configs may be added outside the engine while the file cache is active.
-	return FS_OpenVFSInternal(path, "rb", FS_GAME, false, search_path);
+	return FS_OpenInstalledGameFile(path, search_path, NULL);
 }
 
 byte *FS_LoadGameConfig(const char *path, const char **search_path)
 {
 	return FS_LoadFile(FS_OpenGameConfig(path, search_path), path, FS_LOAD_HEAP, NULL);
+}
+
+byte *FS_LoadInstalledGameFile(const char *path, int *len, qbool *refused)
+{
+	return FS_LoadFile(FS_OpenInstalledGameFile(path, NULL, refused), path, FS_LOAD_HEAP, len);
 }
 
 byte *FS_LoadGameHunkFile(const char *path, int *len)
@@ -599,12 +646,20 @@ static void FS_AddUserPaks(char *dir, searchpath_t *parent, FS_Load_File_Types l
 
 // <-- QW262
 
+// Directory handles have no trailing slash. Archive descriptors need one
+// because FS_AddPak appends the archive name directly.
+static void FS_MountDirectory(const char *dir, FS_Load_File_Types loadstuff)
+{
+	char prefix[MAX_OSPATH];
+
+	if (*dir && FS_FormatOSPath(prefix, sizeof(prefix), "%s/", dir)) {
+		FS_AddPathHandle(prefix, &osfilefuncs, Q_strdup(dir), false, false, loadstuff);
+	}
+}
+
 #ifndef SERVERONLY
 void FS_AddUserDirectory(char *dir)
 {
-	size_t dir_len;
-	char *malloc_dir;
-
 	if (!UserdirSet) {
 		return;
 	}
@@ -626,10 +681,7 @@ void FS_AddUserDirectory(char *dir)
 		return;
 	}
 
-	dir_len = strlen(com_userdir) + 2;
-	malloc_dir = Q_malloc(sizeof(char)*dir_len);
-	snprintf(malloc_dir, dir_len, "%s/", com_userdir);
-	FS_AddPathHandle(com_userdir, &osfilefuncs, malloc_dir, false, false, FS_LOAD_FILE_ALL);
+	FS_MountDirectory(com_userdir, FS_LOAD_FILE_ALL);
 }
 #endif
 
@@ -702,10 +754,12 @@ qbool FS_SetGamedir(char* dir, qbool force)
 	FS_AddGameDirectory(path, FS_LOAD_FILE_ALL);
 	FS_AddHomeGameDirectory();
 
-	// Reload gamedir specific conback as its not flushed
 #ifndef SERVERONLY
-	Draw_InitConback();
+	// Conback is reloaded immediately and must see the selected profile.
+	com_userdir[0] = 0;
 	FS_AddUserDirectory(dir);
+	Draw_InitConback();
+	MenuQC_GamedirChanged();
 #endif
 	return true;
 }
@@ -1144,29 +1198,152 @@ static vfsfile_t *FS_OpenGameOSPath(const char *root, const char *gamedir, const
 	return vfs;
 }
 
+enum {
+	FS_HAS_HOME_FILE = 1u << 0,
+	FS_HAS_USER_FILE = 1u << 1,
+	FS_HAS_HOME_GAME_FILE = 1u << 2,
+	FS_HAS_GAME_FILE = 1u << 3,
+	FS_OVERRIDE_MASK = FS_HAS_HOME_FILE | FS_HAS_USER_FILE | FS_HAS_HOME_GAME_FILE | FS_HAS_GAME_FILE
+};
+
+// BuildHash reports every name synchronously through FS_IndexFile.
+static unsigned int fs_indexing_flags;
+static unsigned int fs_unindexed_override_roots;
+
+// Directory permissions can allow opening a known path without listing it.
+void FS_IndexIncomplete(void)
+{
+	fs_unindexed_override_roots |= fs_indexing_flags;
+}
+
+static unsigned int FS_OverrideFlags(const searchpath_t *search)
+{
+	char home[MAX_OSPATH];
+	const char *dir = search->handle;
+	unsigned int flags = 0;
+
+	if (search->funcs != &osfilefuncs) {
+		return 0;
+	}
+	if (*com_homedir) {
+		if (!strcmp(dir, com_homedir)) {
+			flags |= FS_HAS_HOME_FILE;
+		}
+		if (FS_FormatOSPath(home, sizeof(home), "%s/%s", com_homedir, com_gamedirfile) && !strcmp(dir, home)) {
+			flags |= FS_HAS_HOME_GAME_FILE;
+		}
+	}
+	if (*com_userdir && !strcmp(dir, com_userdir)) {
+		flags |= FS_HAS_USER_FILE;
+	}
+	if (!strcmp(dir, com_gamedir)) {
+		flags |= FS_HAS_GAME_FILE;
+	}
+	return flags;
+}
+
+// The index skips dot names, uses single separators and compares bytes.
+// An OS may also match a different Unicode spelling of the same name.
+static qbool FS_CanIndexOverrideName(const char *name)
+{
+	const char *p;
+	for (p = name; *p; ++p) {
+		if ((unsigned char)*p >= 0x80 || (*p == '/' && p[1] == '/')
+			|| (*p == '.' && (p == name || p[-1] == '/'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static fs_bucket_t *FS_GetFileBucket(const char *name)
+{
+	return (fs_bucket_t *)Hash_GetInsensitiveBucket(filesystemhash, name);
+}
+
+static unsigned int FS_OverrideMask(const char *filename, qbool *use_cache, const fs_bucket_t **entry)
+{
+	*use_cache = *use_cache && fs_cache.value && FS_CanIndexOverrideName(filename);
+	if (!*use_cache) {
+		return FS_OVERRIDE_MASK;
+	}
+	if (filesystemchanged) {
+		FS_RebuildFSHash();
+	}
+	*entry = FS_GetFileBucket(filename);
+	return fs_unindexed_override_roots | (*entry ? (*entry)->flags & FS_OVERRIDE_MASK : 0);
+}
+
+enum {
+	FS_OVERRIDE_DIR_COUNT = 4
+};
+
+typedef struct {
+	char home_game[MAX_OSPATH];
+	const char *dirs[FS_OVERRIDE_DIR_COUNT];
+	int count;
+} fs_override_dirs_t;
+
+// Both the loader and fs_search use the old FS_ANY order without the working directory.
+static void FS_OverrideDirectories(unsigned int mask, fs_override_dirs_t *list)
+{
+	list->count = 0;
+	if ((mask & FS_HAS_HOME_FILE) && *com_homedir) {
+		list->dirs[list->count++] = com_homedir;
+	}
+	if ((mask & FS_HAS_USER_FILE) && *com_userdir) {
+		list->dirs[list->count++] = com_userdir;
+	}
+	if ((mask & FS_HAS_HOME_GAME_FILE) && *com_homedir && FS_FormatOSPath(list->home_game, sizeof(list->home_game), "%s/%s", com_homedir, com_gamedirfile)) {
+		list->dirs[list->count++] = list->home_game;
+	}
+	if ((mask & FS_HAS_GAME_FILE) && *com_gamedir) {
+		list->dirs[list->count++] = com_gamedir;
+	}
+}
+
+static vfsfile_t *FS_OpenLooseOverride(const char *filename, unsigned int mask, const char **search_path)
+{
+	fs_override_dirs_t list;
+	int i;
+
+	if (!mask) {
+		return NULL;
+	}
+	FS_OverrideDirectories(mask, &list);
+	for (i = 0; i < list.count; ++i) {
+		vfsfile_t *file = FS_OpenGameOSPath(list.dirs[i], NULL, filename, "rb", false);
+		if (file) {
+			if (search_path) {
+				searchpath_t *search;
+
+				// Report the mounted source, never the temporary home_game buffer.
+				for (search = fs_searchpaths; search; search = search->next) {
+					if (search->funcs == &osfilefuncs && !strcmp(search->handle, list.dirs[i])) {
+						*search_path = search->handle;
+						break;
+					}
+				}
+			}
+			return file;
+		}
+	}
+	return NULL;
+}
+
 static vfsfile_t *FS_OpenGameOS(const char *filename, char *mode)
 {
 	qbool create_path;
 	vfsfile_t *vfs;
-#ifdef SERVERONLY
-	char cleanpath[MAX_OSPATH];
-
-	filename = FS_GetCleanPath(filename, cleanpath, sizeof(cleanpath));
-	if (!filename) {
-		return NULL;
-	}
-#endif
 
 	// Retry writes with directory creation only after every normal open fails.
 	for (create_path = false; ; create_path = true) {
-#ifndef SERVERONLY
 		if (*com_userdir) {
 			vfs = FS_OpenGameOSPath(com_userdir, NULL, filename, mode, create_path);
 			if (vfs) {
 				return vfs;
 			}
 		}
-#endif
 		if (*com_homedir) {
 			vfs = FS_OpenGameOSPath(com_homedir, com_gamedirfile, filename, mode, create_path);
 			if (vfs) {
@@ -1210,7 +1387,11 @@ qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...)
 static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativeto_t relativeto,
                                    qbool use_cache, const char **search_path)
 {
+#ifdef SERVERONLY
+	char cleanpath[MAX_OSPATH];
+#endif
 	char *normalized;
+	const fs_bucket_t *entry = NULL;
 	flocation_t loc;
 	vfsfile_t *vfs = NULL;
 
@@ -1225,6 +1406,16 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 		return vfs;
 	}
 
+#ifdef SERVERONLY
+	// Direct reads bypass the server path check in FS_LocateFile.
+	if (relativeto == FS_GAME_OS || relativeto == FS_GAME_OVERRIDE) {
+		filename = FS_GetCleanPath(filename, cleanpath, sizeof(cleanpath));
+		if (!filename) {
+			return NULL;
+		}
+	}
+#endif
+
 	/* General opening of files */
 	switch (relativeto)
 	{
@@ -1234,11 +1425,30 @@ static vfsfile_t *FS_OpenVFSInternal(const char *filename, char *mode, relativet
 	case FS_GAME_OS:	//OS access only, no paks
 		return FS_OpenGameOS(filename, mode);
 
+	case FS_GAME_OVERRIDE:
+		if (mode[0] != 'r') {
+			return NULL;
+		}
+		if (!FS_UnsafeFilename(filename) && !FS_HasAmbiguousWindowsPath(filename)) {
+			unsigned int mask = FS_OverrideMask(filename, &use_cache, &entry);
+			vfs = FS_OpenLooseOverride(filename, mask, search_path);
+			if (vfs) {
+				return vfs;
+			}
+			if (use_cache && !entry) {
+#if defined(WITH_ZIP) && !defined(SERVERONLY)
+				return FS_OpenBuiltinEmoticon(filename);
+#else
+				return NULL;
+#endif
+			}
+		}
+		// Fall through to the normal game search.
 	case FS_GAME:
 		if (mode[0] != 'r') {
 			return FS_OpenVFS(filename, mode, FS_GAME_OS);
 		}
-		if (FS_LocateFile(filename, FSLFRT_IFFOUND, &loc, use_cache)) {
+		if (FS_LocateFile(filename, FSLFRT_IFFOUND, &loc, use_cache, false, entry)) {
 			vfs = loc.search->funcs->OpenVFS(loc.search->handle, &loc, mode);
 			if (vfs && search_path) {
 				*search_path = loc.search->handle;
@@ -2129,6 +2339,7 @@ void FS_InitModuleFS (void)
 	Cvar_SetCurrentGroup(CVAR_GROUP_FILESYSTEM);
 	Cvar_Register(&fs_cache);
 #ifndef SERVERONLY
+	Cvar_Register(&mod_loadmappackages);
 	Cvar_Register(&fs_savegame_home);
 #endif
 	Cvar_ResetCurrentGroup();
@@ -2301,8 +2512,37 @@ void FS_Locate_f (void)
 		Com_Printf("Not found\n");
 }
 
+void FS_IndexFile(char *name, void *lookup)
+{
+	fs_bucket_t *entry = FS_GetFileBucket(name);
+
+	if (!entry) {
+		entry = Q_malloc(sizeof(*entry));
+		entry->flags = 0;
+		Hash_AddInsensitive(filesystemhash, name, lookup, &entry->bucket);
+		++fs_hash_files;
+	}
+	else {
+		++fs_hash_dups;
+		// On case-sensitive systems a different spelling may bypass a loose file
+		// and resolve to an archive. Keep the original lookup priority intact.
+		if (strcmp(entry->bucket.keystring, name)) {
+			if (!fs_case_variants) {
+				fs_case_variants = Hash_InitTable(64);
+			}
+			if (!Hash_Get(fs_case_variants, name)) {
+				Hash_Add(fs_case_variants, name, lookup, NULL);
+			}
+		}
+	}
+	// A shadowed loose copy matters to overrides. Keep the normal winner.
+	entry->flags |= fs_indexing_flags;
+}
+
 void FS_FlushFSHash(void)
 {
+	Hash_ShutdownTable(fs_case_variants);
+	fs_case_variants = NULL;
 	if (filesystemhash)
 	{
 		Hash_Flush(filesystemhash);
@@ -2328,7 +2568,7 @@ void FS_RebuildFSHash(void)
 	searchpath_t	*search;
 	if (!filesystemhash)
 	{
-		filesystemhash = Hash_InitTable(1024);
+		filesystemhash = Hash_InitTable(4096);
 	}
 	else
 	{
@@ -2338,14 +2578,37 @@ void FS_RebuildFSHash(void)
 	fs_hash_dups = 0;
 	fs_hash_files = 0;
 
+	// Mount deduplication ignores case. A different spelling can name
+	// a separate directory, so probe any root without an exact mount.
+	fs_unindexed_override_roots = (*com_gamedir ? FS_HAS_GAME_FILE : 0)
+		| (*com_userdir ? FS_HAS_USER_FILE : 0)
+		| (*com_homedir ? FS_HAS_HOME_FILE | FS_HAS_HOME_GAME_FILE : 0);
 	for (search = fs_searchpaths ; search ; search = search->next)
 	{
+		fs_indexing_flags = FS_OverrideFlags(search);
+		fs_unindexed_override_roots &= ~fs_indexing_flags;
 		search->funcs->BuildHash(search->handle);
+		fs_indexing_flags = 0;
 	}
 
 	filesystemchanged = false;
 
 	Com_DPrintf("%i unique files, %i duplicates\n", fs_hash_files, fs_hash_dups);
+}
+
+// A directory handle is its path. Every archive handle starts with its filename.
+static const char *FS_SearchPathName(const searchpath_t *path)
+{
+	return path->handle;
+}
+
+static qbool FS_RegularFile(const char *dir, const char *name)
+{
+	char file[MAX_OSPATH];
+	struct stat st;
+
+	return FS_FormatOSPath(file, sizeof(file), "%s/%s", dir, name) &&
+		stat(file, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
 }
 
 /*
@@ -2356,7 +2619,7 @@ Finds a file in the search path, optionally using the cache.
 FSLF_ReturnType_e selects how the result is returned.
 ============
 */
-static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache)
+static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc, qbool use_cache, qbool regular_only, const fs_bucket_t *known_entry)
 {
 	int             depth = 0;
 	int             len;
@@ -2373,7 +2636,10 @@ static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flo
 	}
 #endif
 
-	if (use_cache && fs_cache.value) {
+	if (known_entry) {
+		pf = known_entry->bucket.data;
+	}
+	else if (use_cache && fs_cache.value) {
 		if (filesystemchanged) {
 			FS_RebuildFSHash();
 		}
@@ -2387,7 +2653,11 @@ static int FS_LocateFile(const char *filename, FSLF_ReturnType_e returntype, flo
 	// search through the path, one element at a time.
 	//
 	for (search = fs_searchpaths; search; search = search->next) {
-		if (search->funcs->FindFile(search->handle, loc, filename, pf)) {
+		// Directory enumeration can include pipes. Avoid opening those during fs_search.
+		qbool probe = !regular_only || search->funcs != &osfilefuncs ||
+			((!pf || pf == search->handle) && FS_RegularFile(search->handle, filename));
+
+		if (probe && search->funcs->FindFile(search->handle, loc, filename, pf)) {
 			if (loc) {
 				loc->search = search;
 				len = loc->len;
@@ -2428,7 +2698,7 @@ out:
 
 int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc)
 {
-	return FS_LocateFile(filename, returntype, loc, true);
+	return FS_LocateFile(filename, returntype, loc, true, false, NULL);
 }
 
 // True when the copy of filename that FS_GAME opens comes from the game
@@ -2449,11 +2719,314 @@ qbool FS_FileInGameDir(const char *filename)
 	return false;
 }
 
+// Report the actual override source so shared UI images cannot replace a
+// mod's lump simply because another copy exists somewhere in the mod paths.
+vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir)
+{
+	const char *source = NULL;
+	searchpath_t *search;
+	vfsfile_t *file = FS_OpenVFSInternal(filename, "rb", FS_GAME_OVERRIDE, true, in_gamedir ? &source : NULL);
+
+	if (in_gamedir) {
+		*in_gamedir = false;
+		for (search = fs_searchpaths; source && search && search != fs_base_searchpaths; search = search->next) {
+			if (search->handle == source) {
+				*in_gamedir = true;
+				break;
+			}
+		}
+	}
+	return file;
+}
+
 // True when the game directory was named with -game on the command line.
 qbool FS_GameDirFromGameParm(void)
 {
 	return COM_CheckParm(FS_GAME_ARGUMENT) != 0;
 }
+
+#ifndef SERVERONLY
+// A map package is a zip archive appended to a .bsp, mounted as the last search
+// path so that installed files always win.
+
+cvar_t mod_loadmappackages = { "mod_loadmappackages", "1" };
+
+static searchpath_t *map_package;
+static char map_package_bsp[MAX_QPATH];
+// Cleared only by FS_MapPackage_Unmount, so a package closed any other way is
+// still reported to the caller that drops data cached from it.
+static qbool map_package_unreported;
+
+qbool FS_MapPackage_IsHandle(const void *handle)
+{
+	return map_package && map_package->handle == handle;
+}
+
+qbool FS_FileInMapPackage(const char *filename)
+{
+	flocation_t loc;
+	char *normalized;
+	qbool found;
+
+	if (!map_package) {
+		return false;
+	}
+	normalized = FS_CopyPathWithForwardSlashes(filename);
+	found = FS_FLocateFile(normalized ? normalized : filename, FSLFRT_IFFOUND, &loc) && loc.search == map_package;
+	Q_free(normalized);
+	return found;
+}
+
+// The tail is searched last and lies past the base paths, which FS_SetGamedir
+// doesn't free.
+static void FS_MapPackage_Link(void)
+{
+	searchpath_t **link = &fs_searchpaths;
+
+	while (*link) {
+		link = &(*link)->next;
+	}
+	*link = map_package;
+
+	// a valid hash keeps the first provider of a name and a dirty one is
+	// rebuilt in search path order, so either way the package comes last
+	if (filesystemhash && !filesystemchanged) {
+		map_package->funcs->BuildHash(map_package->handle);
+	}
+}
+
+// The hash may point into the package's file table, so it is flushed as well.
+static void FS_MapPackage_Unlink(void)
+{
+	searchpath_t **link = &fs_searchpaths;
+
+	while (*link && *link != map_package) {
+		link = &(*link)->next;
+	}
+	if (*link) {
+		*link = map_package->next;
+	}
+	map_package->next = NULL;
+
+	FS_FlushFSHash();
+}
+
+static void FS_MapPackage_Close(void)
+{
+	if (!map_package) {
+		return;
+	}
+
+	FS_MapPackage_Unlink();
+	map_package->funcs->ClosePath(map_package->handle);
+	Q_free(map_package);
+	map_package_bsp[0] = '\0';
+}
+
+#ifdef WITH_ZIP
+// A zip archive ends with a 22-byte end of central directory record, so a map
+// followed by no more than that carries no package.
+#define ZIP_END_RECORD_SIZE 22
+
+// The largest image the loaders take: 4096x4096 (IMAGE_MAX_DIMENSIONS) stored
+// as uncompressed RGBA, plus 64 KiB of file headers.
+#define MAP_PACKAGE_MAX_IMAGE_SIZE (4096 * 4096 * 4 + 65536)
+
+// Models, .lit files and sounds are read whole into the hunk, where running out
+// is fatal; a sixteenth of its 256 MiB default leaves room for the map.
+// .loc files go to the heap but get the same cap.
+#define MAP_PACKAGE_MAX_HUNK_FILE_SIZE (16 * 1024 * 1024)
+
+static const char *map_package_image_exts[] = { "tga", "png", "jpg", "pcx", NULL };
+static const char *map_package_model_exts[] = { "mdl", "md3", "spr", "bsp", NULL };
+
+static int map_package_seen, map_package_accepted;
+
+static qbool FS_MapPackage_HasExtension(const char *ext, const char **exts)
+{
+	for (; *exts; exts++) {
+		if (!strcmp(ext, *exts)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static qbool FS_MapPackage_IsImagePath(const char *name)
+{
+	static const char *ui_dirs[] = { "charsets/", "wad/", "scoreboard/", "tracker/", "scrollbars/", "levelshots/", "menu/", "emoticons/", NULL };
+	const char **dir;
+
+	if (Q_has_prefix(name, "textures/")) {
+		for (dir = ui_dirs; *dir; dir++) {
+			if (Q_has_prefix(name + sizeof("textures/") - 1, *dir)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	return Q_has_prefix(name, "gfx/env/");
+}
+
+static qbool FS_MapPackage_IsInstalled(const char *name, const char **exts)
+{
+	char path[MAX_QPATH];
+
+	for (; *exts; exts++) {
+		COM_StripExtension(name, path, sizeof(path));
+		strlcat(path, ".", sizeof(path));
+		strlcat(path, *exts, sizeof(path));
+		if (FS_FLocateFile(path, FSLFRT_IFFOUND, NULL)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Directly in maps/, the second of the places a .lit is looked for, so one
+// installed under lits/ would be found only after the package's.
+static qbool FS_MapPackage_IsLitPath(const char *name)
+{
+	if (!Q_has_prefix(name, "maps/") || strchr(name + 5, '/')) {
+		return false;
+	}
+	return !FS_FLocateFile(va("lits/%s", name + 5), FSLFRT_IFFOUND, NULL);
+}
+
+// The server supplies the archive, so it may add map content only. Images need
+// filtering across formats; model replacements are resolved by Mod_LoadModel.
+// Must run before the package is linked.
+static qbool FS_MapPackage_Accept(const char *name, unsigned long size)
+{
+	const char *ext;
+
+	map_package_seen++;
+
+	if (!FS_IsSafeRelativePath(name) || strchr(name, '\\')) {
+		return false;
+	}
+
+	ext = COM_FileExtension(name);
+	if (FS_MapPackage_HasExtension(ext, map_package_image_exts)) {
+		if (size > MAP_PACKAGE_MAX_IMAGE_SIZE || !FS_MapPackage_IsImagePath(name) ||
+			FS_MapPackage_IsInstalled(name, map_package_image_exts)) {
+			return false;
+		}
+	}
+	else if (size > MAP_PACKAGE_MAX_HUNK_FILE_SIZE) {
+		return false;
+	}
+	else if (FS_MapPackage_HasExtension(ext, map_package_model_exts)) {
+		if (!Q_has_prefix(name, strcmp(ext, "bsp") ? "progs/" : "maps/") ||
+			FS_FLocateFile(name, FSLFRT_IFFOUND, NULL)) {
+			return false;
+		}
+	}
+	else if (!strcmp(ext, "wav")) {
+		if (!Q_has_prefix(name, "sound/")) {
+			return false;
+		}
+	}
+	else if (!strcmp(ext, "lit")) {
+		if (!FS_MapPackage_IsLitPath(name)) {
+			return false;
+		}
+	}
+	else if (!strcmp(ext, "loc")) {
+		if (!Q_has_prefix(name, "locs/")) {
+			return false;
+		}
+	}
+	// Particle sets and a skybox's wind settings, which are parsed and never
+	// executed.
+	else if (!strcmp(ext, "cfg")) {
+		size_t len = strlen(name);
+		qbool wind = Q_has_prefix(name, "gfx/env/") && len >= sizeof("_wind.cfg") - 1 &&
+			!strcmp(name + len - (sizeof("_wind.cfg") - 1), "_wind.cfg");
+
+		if (!wind && !Q_has_prefix(name, "particles/")) {
+			return false;
+		}
+	}
+	else {
+		return false;
+	}
+
+	map_package_accepted++;
+	return true;
+}
+
+// Opens the map as CM_OpenMap does. A map in a pk3 is skipped, as each seek in
+// an entry inflates it again; an ordinary map costs one header read.
+static void FS_MapPackage_Open(const char *bspname)
+{
+	searchpath_t *search;
+	vfsfile_t *vf;
+	void *handle;
+	int end;
+
+	if (!(vf = FS_OpenVFS(bspname, "rb", FS_GAME))) {
+		return;
+	}
+
+	end = vf->seekingisabadplan ? -1 : Mod_BSPX_FindDataEnd(vf);
+	if (end < 0 || VFS_GETLEN(vf) - (unsigned long)end <= ZIP_END_RECORD_SIZE) {
+		VFS_CLOSE(vf);
+		return;
+	}
+
+	map_package_seen = map_package_accepted = 0;
+	if (!(handle = FSZIP_LoadFromVFS(vf, bspname, FS_MapPackage_Accept))) {
+		Com_DPrintf("%s: the data after the map is not a usable zip archive\n", bspname);
+		VFS_CLOSE(vf);
+		return;
+	}
+
+	Com_DPrintf("%s: mounting %d of %d map package entries\n", bspname, map_package_accepted, map_package_seen);
+	// Keep even a fully filtered package: fs_restart can remove an installed
+	// replacement, making one of its entries usable again.
+
+	search = Q_calloc(1, sizeof(*search));
+	search->funcs = &zipfilefuncs;
+	search->handle = handle;
+	search->copyprotected = true;
+	search->istemporary = true;
+
+	map_package = search;
+	strlcpy(map_package_bsp, bspname, sizeof(map_package_bsp));
+	map_package_unreported = true;
+	FS_MapPackage_Link();
+}
+#endif // WITH_ZIP
+
+// Mounts the package of bspname, if mod_loadmappackages is set, until
+// FS_MapPackage_Unmount; a package of another map is closed first.
+void FS_MapPackage_Mount(const char *bspname)
+{
+	if (map_package && !strcmp(map_package_bsp, bspname)) {
+		return;
+	}
+	FS_MapPackage_Close();
+
+#ifdef WITH_ZIP
+	if (mod_loadmappackages.integer) {
+		FS_MapPackage_Open(bspname);
+	}
+#endif
+}
+
+// Returns true if a package has been mounted since the last call that returned
+// true, mounted still or not: data read from it may be cached by name.
+qbool FS_MapPackage_Unmount(void)
+{
+	qbool unreported = map_package_unreported;
+
+	FS_MapPackage_Close();
+	map_package_unreported = false;
+
+	return unreported;
+}
+#endif // !SERVERONLY
 
 #ifdef WITH_ZIP
 typedef struct {
@@ -2692,12 +3265,12 @@ static int FS_AddWildDataFiles (char *descriptor, int size, void *vparam)
 
 	snprintf (pakfile, sizeof (pakfile), "%s%s", param->parentdesc, descriptor);
 
-	for (search = fs_searchpaths; search; search = search->next)
+	// Include the parent so a truncated nested descriptor cannot alias it.
+	// Older mounts may have case-distinct paths with their own archives.
+	for (search = fs_searchpaths; search && search != param->parentpath->next; search = search->next)
 	{
-		if (search->funcs != funcs)
-			continue;
-		if (!strcasecmp((char*)search->handle, pakfile))	//assumption: first member of structure is a char array
-			return true; //already loaded (base paths?)
+		if (search->funcs == funcs && !strcasecmp(FS_SearchPathName(search), pakfile))
+			return true;
 	}
 
 	search = param->parentpath;
@@ -2777,10 +3350,7 @@ void FS_AddGameDirectory (char *dir, FS_Load_File_Types loadstuff)
 
 static void FS_AddGameSearchPath(const char *dir, FS_Load_File_Types loadstuff)
 {
-	size_t size;
 	searchpath_t *search;
-	char *p;
-	char tmp_path[MAX_OSPATH];
 
 	for (search = fs_searchpaths; search; search = search->next)
 	{
@@ -2791,12 +3361,7 @@ static void FS_AddGameSearchPath(const char *dir, FS_Load_File_Types loadstuff)
 			return; //already loaded (base paths?)
 	}
 
-	// add the directory to the search path
-	size = strlen (dir) + 1;
-	p = Q_malloc_named(size, dir);
-	strlcpy (p, dir, size);
-	snprintf(&tmp_path[0], sizeof(tmp_path), "%s/", dir);
-	FS_AddPathHandle (tmp_path, &osfilefuncs, p, false, false, loadstuff);
+	FS_MountDirectory(dir, loadstuff);
 }
 
 /*
@@ -2832,6 +3397,14 @@ void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 	}
 #endif
 
+#ifndef SERVERONLY
+	// the client may still hold the map the package belongs to, so it is kept
+	// out of the paths rebuilt here and appended to them again afterwards
+	if (map_package) {
+		FS_MapPackage_Unlink();
+	}
+#endif
+
 	FS_FlushFSHash();
 
 	oldpaths = fs_searchpaths;
@@ -2852,7 +3425,9 @@ void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 		next = oldpaths->next;
 
 		if (oldpaths->funcs == &osfilefuncs) {
-			FS_AddGameSearchPath(oldpaths->handle, reloadflags);
+			// Replay accepted mounts in order. Deduplicating again can drop
+			// an explicit user directory whose name differs only in case.
+			FS_MountDirectory(oldpaths->handle, reloadflags);
 		}
 		// The last base path must already be in the rebuilt list.
 		if (oldbase == oldpaths) {
@@ -2866,6 +3441,20 @@ void FS_ReloadPackFilesFlags(FS_Load_File_Types reloadflags)
 
 	if (!fs_base_searchpaths)
 		fs_base_searchpaths = fs_searchpaths;
+
+#ifndef SERVERONLY
+	if (map_package) {
+#ifdef WITH_ZIP
+		// Recheck installed alternatives against the rebuilt paths, while the
+		// package is still unlinked. Keep its archive and open streams alive.
+		map_package_seen = map_package_accepted = 0;
+		if (!FSZIP_RefreshFilter(map_package->handle, FS_MapPackage_Accept)) {
+			Com_DPrintf("%s: could not refresh map package entries\n", map_package_bsp);
+		}
+#endif
+		FS_MapPackage_Link();
+	}
+#endif
 }
 
 void FS_UnloadPackFiles(void)
@@ -2893,35 +3482,288 @@ void FS_ReloadPackFiles_f(void)
 	FS_Path_f();
 }
 
-void FS_ListFiles_f(void)
+typedef struct {
+	searchpath_t *path;
+	const char *query;
+	const char *normalized_query;
+	hashtable_t *matches;
+} fs_search_source_t;
+
+typedef struct {
+	fs_search_source_t *sources;
+	int count;
+} fs_search_t;
+
+static qbool FS_IsSearchPath(const char *name)
 {
-	if (Cmd_Argc() != 2) {
-		Com_Printf("Usage: fs_search <extension>\nLists files in search paths with given extension\n");
+	// POSIX clients can open names containing a colon.
+#ifdef SERVERONLY
+	if (strchr(name, ':')) {
+		return false;
 	}
-	else if (!fs_cache.value) {
-		Com_Printf("Can't search, fs_cache must be turned on\n");
-	}
-	else {
-		int i;
-		char *ext = Cmd_Argv(1);
-		size_t ext_len = strlen(ext);
+#endif
+	return FS_HasSafePathComponents(name) && !FS_HasAmbiguousWindowsPath(name);
+}
 
-		if (filesystemchanged) {
-			FS_RebuildFSHash();
+static const char *FS_SearchRelativePath(const char *path, const char *root)
+{
+	size_t len = strlen(root);
+
+	if (!len || strncmp(path, root, len)) {
+		return NULL;
+	}
+	if (!path[len]) {
+		return ".";
+	}
+	if (path[len] != '/' || !FS_IsSearchPath(path + len + 1)) {
+		return NULL;
+	}
+	return path + len + 1;
+}
+
+// The game index drops shadowed copies. Visit each archive once per command
+// rather than performing a linear scan for each matching file.
+static int FS_SearchArchiveFile(char *name, int size, void *data)
+{
+	fs_search_source_t *source = data;
+
+	if (strstri(name, source->query) || (source->normalized_query && strstri(name, source->normalized_query))) {
+		if (!source->matches) {
+			source->matches = Hash_InitTable(256);
 		}
+		Hash_AddInsensitive(source->matches, name, source->path, NULL);
+	}
+	return true;
+}
 
-		for (i = 0; i < filesystemhash->numbuckets; i++) {
-			bucket_t *b = filesystemhash->bucket[i];
-			while (b) {
-				char *key = b->keystring;
-				size_t len = strlen(key);
-				if (len >= ext_len && strcmp(key + (len - ext_len), ext) == 0) {
-					Com_Printf("%s\n", b->keystring);
-				}
-				b = b->next;
+static void FS_PrintSearchSource(const char *path, qbool active)
+{
+	const char *base = FS_SearchRelativePath(path, com_basedir);
+	const char *home = FS_SearchRelativePath(path, com_homedir);
+	const char *prefix = "";
+
+	// Prefer the more specific nested root.
+	if (home && (!base || strlen(com_homedir) > strlen(com_basedir))) {
+		prefix = "[home] ";
+		path = home;
+	}
+	else if (base) {
+		prefix = "[base] ";
+		path = base;
+	}
+
+	if (!active) {
+		Com_Printf("    %s%s\n", prefix, path);
+		return;
+	}
+#ifdef SERVERONLY
+	Com_Printf("  * %s%s\n", prefix, path);
+#else
+	// Only the marker uses color codes. Print the path literally.
+	Print_flags[Print_current] &= ~PR_LITERAL;
+	Com_Printf("  &c0f0*&r ");
+	Print_flags[Print_current] |= PR_LITERAL;
+	Com_Printf("%s%s\n", prefix, path);
+#endif
+}
+
+#ifndef SERVERONLY
+static qbool FS_SearchUsesOverride(const char *name)
+{
+	const char *extension = COM_FileExtension(name);
+
+	return !strcasecmp(name, "crosshairs/crosshair.txt") || !strcasecmp(extension, "link") || R_IsImageExtension(extension);
+}
+#endif
+
+// Compare path spellings exactly. QW and qw can be distinct directories.
+static qbool FS_DirectoryListed(const char *const *dirs, int count, const char *dir)
+{
+	int i;
+
+	for (i = 0; i < count; ++i) {
+		if (!strcmp(dirs[i], dir)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Only probe regular files. Opening a pipe here could block the console.
+static qbool FS_SearchReadable(const char *dir, const char *name)
+{
+	return FS_RegularFile(dir, name) && osfilefuncs.FindFile((void *)dir, NULL, name, NULL);
+}
+
+static void FS_PrintSearchHeader(const char *name, qbool first)
+{
+	if (first) {
+		if (*com_basedir) {
+			Com_Printf("[base] %s\n", com_basedir);
+		}
+		if (*com_homedir && strcmp(com_basedir, com_homedir)) {
+			Com_Printf("[home] %s\n", com_homedir);
+		}
+	}
+	Com_Printf("%s\n", name);
+}
+
+static qbool FS_PrintSearchMatch(const char *name, const fs_search_t *search, qbool first)
+{
+	const fs_bucket_t *entry = NULL;
+	qbool use_cache = true;
+	const char *lookup = name;
+	char *normalized = NULL;
+	fs_override_dirs_t overrides;
+	const char *selected = NULL;
+	int i;
+
+	if (!FS_IsSearchPath(name)) {
+		return false;
+	}
+	overrides.count = 0;
+#ifndef SERVERONLY
+	// Keep the spelling from the index for display, but look up image paths
+	// with the same separators as FS_OpenVFS. A pack can contain backslashes.
+	normalized = FS_CopyPathWithForwardSlashes(name);
+	if (FS_SearchUsesOverride(normalized ? normalized : name) && !FS_UnsafeFilename(name)) {
+		unsigned int mask;
+
+		lookup = normalized ? normalized : name;
+		mask = FS_OverrideMask(lookup, &use_cache, &entry);
+		FS_OverrideDirectories(mask, &overrides);
+		for (i = 0; i < overrides.count; ++i) {
+			const char *dir = overrides.dirs[i];
+			qbool active = !selected;
+
+			if (FS_DirectoryListed(overrides.dirs, i, dir) || !FS_SearchReadable(dir, lookup)) {
+				continue;
+			}
+			if (active) {
+				FS_PrintSearchHeader(name, first);
+				selected = dir;
+			}
+			FS_PrintSearchSource(dir, active);
+		}
+	}
+#endif
+	if (!selected) {
+		flocation_t loc;
+
+		if (FS_LocateFile(lookup, FSLFRT_LENGTH, &loc, use_cache, true, entry) < 0) {
+			Q_free(normalized);
+			return false;
+		}
+		selected = FS_SearchPathName(loc.search);
+		FS_PrintSearchHeader(name, first);
+		FS_PrintSearchSource(selected, true);
+	}
+	// List the remaining sources in the normal game search order.
+	for (i = 0; i < search->count; ++i) {
+		const fs_search_source_t *source = &search->sources[i];
+		const searchpath_t *path = source->path;
+
+		if (!strcmp(FS_SearchPathName(path), selected)) {
+			continue;
+		}
+		if (path->funcs == &osfilefuncs) {
+			if (FS_DirectoryListed(overrides.dirs, overrides.count, path->handle) || !FS_SearchReadable(path->handle, lookup)) {
+				continue;
+			}
+		}
+		else if (!source->matches || !Hash_GetInsensitive(source->matches, lookup)) {
+			continue;
+		}
+		FS_PrintSearchSource(FS_SearchPathName(path), false);
+	}
+	Q_free(normalized);
+	return true;
+}
+
+static qbool FS_SearchNames(const hashtable_t *names, const char *query, const fs_search_t *search, qbool found)
+{
+	int i;
+
+	for (i = 0; i < names->numbuckets; ++i) {
+		const bucket_t *entry;
+
+		for (entry = names->bucket[i]; entry; entry = entry->next) {
+			if (strstri(entry->keystring, query)) {
+				found |= FS_PrintSearchMatch(entry->keystring, search, !found);
 			}
 		}
 	}
+	return found;
+}
+
+void FS_ListFiles_f(void)
+{
+	const char *query = Cmd_Argv(1);
+	fs_search_t search;
+	char *normalized_query;
+	searchpath_t *path;
+	unsigned flags = Print_flags[Print_current];
+	qbool found;
+	int i;
+
+	if (Cmd_Argc() != 2 || !*query) {
+		Com_Printf("Usage: fs_search <text>\nSearch file names and paths ignoring case. The selected source comes first, marked with *.\n");
+#ifndef SERVERONLY
+		Com_Printf("Images, image links, skins and crosshairs/crosshair.txt prefer loose files.\n");
+#endif
+		return;
+	}
+	if (!fs_cache.value) {
+		Com_Printf("Can't search, fs_cache must be turned on\n");
+		return;
+	}
+	if (filesystemchanged) {
+		FS_RebuildFSHash();
+	}
+
+	search.count = 0;
+	for (path = fs_searchpaths; path; path = path->next) {
+		++search.count;
+	}
+	search.sources = Q_calloc(search.count, sizeof(*search.sources));
+	normalized_query = FS_CopyPathWithForwardSlashes(query);
+	search.count = 0;
+	for (path = fs_searchpaths; path; path = path->next) {
+		fs_search_source_t *source;
+
+		// The profile can mount the game directory and its packs a second time.
+		for (i = 0; i < search.count; ++i) {
+			if (!strcmp(FS_SearchPathName(search.sources[i].path), FS_SearchPathName(path))) {
+				break;
+			}
+		}
+		if (i < search.count) {
+			continue;
+		}
+		source = &search.sources[search.count++];
+		source->path = path;
+		source->query = query;
+		source->normalized_query = normalized_query;
+		if (path->funcs != &osfilefuncs) {
+			path->funcs->EnumerateFiles(path->handle, "*", FS_SearchArchiveFile, source);
+		}
+	}
+
+	// Do not run console triggers while borrowing the query and the index.
+	Print_flags[Print_current] |= PR_TR_SKIP | PR_NORESET | PR_LITERAL;
+	found = FS_SearchNames(filesystemhash, query, &search, false);
+	if (fs_case_variants) {
+		found = FS_SearchNames(fs_case_variants, query, &search, found);
+	}
+	if (!found) {
+		Com_Printf("No matches for \"%s\"\n", query);
+	}
+	Print_flags[Print_current] = flags;
+	for (i = 0; i < search.count; ++i) {
+		Hash_ShutdownTable(search.sources[i].matches);
+	}
+	Q_free(search.sources);
+	Q_free(normalized_query);
 }
 
 void FS_EnumerateFiles (char *match, int (*func)(char *, int, void *), void *parm)
@@ -3072,6 +3914,35 @@ qbool FS_HasAmbiguousWindowsPath(const char* name)
 	return false;
 }
 
+// True if path can't leave the directory it is resolved against: no leading
+// separator, no ':', and no empty, "." or ".." component between '/' or '\'.
+qbool FS_IsSafeRelativePath(const char *path)
+{
+	return !strchr(path, ':') && FS_HasSafePathComponents(path);
+}
+
+static qbool FS_HasSafePathComponents(const char *path)
+{
+	const char *segment = path;
+	for (;;) {
+		size_t len;
+		const char *slash = strpbrk(segment, "/\\");
+
+		len = slash ? (size_t)(slash - segment) : strlen(segment);
+		if (!len || (len == 1 && segment[0] == '.') ||
+			(len == 2 && segment[0] == '.' && segment[1] == '.')) {
+			return false;
+		}
+
+		if (!slash) {
+			break;
+		}
+		segment = slash + 1;
+	}
+
+	return true;
+}
+
 void FS_Shutdown(void)
 {
 	searchpath_t* path;
@@ -3084,6 +3955,12 @@ void FS_Shutdown(void)
 	}
 #endif
 
+#ifndef SERVERONLY
+	FS_MapPackage_Close();
+#endif
+
+	Hash_ShutdownTable(fs_case_variants);
+	fs_case_variants = NULL;
 	Hash_ShutdownTable(filesystemhash);
 	filesystemhash = NULL;
 

@@ -24,8 +24,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <vulkan/vulkan.h>
 #include "quakedef.h"
 
-#include <SDL.h>
-#include <SDL_vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 
 #include "vk_local.h"
 #include "tr_types.h"
@@ -2482,10 +2482,12 @@ static void VK_Stub_DrawAliasModelShadow(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawAliasModelPowerupShell(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawAlias3ModelPowerupShell(entity_t* ent) { (void)ent; }
 static void VK_Stub_DrawSpriteModel(entity_t* ent) { (void)ent; }
-static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec3_t up, vec3_t right)
+static void VK_DrawSimpleItem(model_t* model, int skin, vec3_t origin, float scale, vec3_t up, vec3_t right, float alpha)
 {
 	texture_ref texture;
 	r_sprite3d_vert_t* vert;
+
+	(void)alpha;
 
 	if (!model || skin < 0 || skin >= MAX_SIMPLE_TEXTURES) {
 		return;

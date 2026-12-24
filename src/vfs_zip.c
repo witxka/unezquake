@@ -37,25 +37,26 @@
 //===========================
 // These functions provide IO support for the unzip library using our VFS layer
 
+// The opaque pointer is the archive's vfsfile_t, which minizip then passes
+// back as the stream to every other callback.
 static void *FSZIP_ZOpenFile(void *fin, const char *filename, int mode) {
-	vfsfile_t *vfs_fin = (vfsfile_t *)fin;
-
-	// VFS-TODO Maybe need to increase reference count
-	if ((mode & ZLIB_FILEFUNC_MODE_READWRITEFILTER)==ZLIB_FILEFUNC_MODE_READ) {
-	} else if (mode & ZLIB_FILEFUNC_MODE_EXISTING) {
-		Sys_Error("FSZIP_ZOpenFile: Unsupported file mode: MODE_EXISTING");
-		return NULL;
-	} else if (mode & ZLIB_FILEFUNC_MODE_CREATE) {
-		Sys_Error("FSZIP_ZOpenFile: Unsupported file mode: write");
+	if ((mode & ZLIB_FILEFUNC_MODE_READWRITEFILTER) != ZLIB_FILEFUNC_MODE_READ) {
 		return NULL;
 	}
 
-	return vfs_fin;
+	return fin;
 }
 
 static unsigned long FSZIP_ZReadFile(void *fin, void *stream, void *buf, unsigned long size) {
 	vfsfile_t *vfs_fin = (vfsfile_t *)stream;
-	return VFS_READ(vfs_fin, buf, size, NULL);
+	int r;
+
+	if (size > INT_MAX) {
+		return 0;
+	}
+
+	r = VFS_READ(vfs_fin, buf, (int)size, NULL);
+	return r > 0 ? r : 0;
 }
 
 static unsigned long FSZIP_ZWriteFile(void *fin, void *stream, const void *buf, unsigned long size) {
@@ -79,7 +80,6 @@ static long FSZIP_ZSeekFile(void *fin, void *stream, unsigned long offset, int o
 	case ZLIB_FILEFUNC_SEEK_END: fseek_origin = SEEK_END; break;
 	case ZLIB_FILEFUNC_SEEK_SET: fseek_origin = SEEK_SET; break;
 	default:
-		Sys_Error("FSZIP_ZSeekFile: Unsupported seek origin: Unknown");
 		return -1;
 	}
 
@@ -88,10 +88,9 @@ static long FSZIP_ZSeekFile(void *fin, void *stream, unsigned long offset, int o
 	return r;
 }
 
+// The zipfile_t owns the archive's vfsfile_t and closes it after unzClose,
+// and a failed open must leave it to the caller.
 static int FSZIP_ZCloseFile(void *fin, void *stream) {
-	// vfsfile_t *vfs_fin = (vfsfile_t *)stream;
-	// VFS-TODO: Need to decrease references
-	// VFS_CLOSE(vfs_fin);
 	return 0;
 }
 
@@ -122,6 +121,7 @@ typedef struct zipfile_s
 	char filename[MAX_OSPATH];
 	unzFile handle;
 	int		numfiles;
+	int		maxfiles;
 	packfile_t	*files;
 
 #ifdef HASH_FILESYSTEM
@@ -386,13 +386,7 @@ static void FSZIP_BuildHash(void *handle)
 
 	for (i = 0; i < zip->numfiles; i++)
 	{
-		if (!Hash_GetInsensitive(filesystemhash, zip->files[i].name))
-		{
-			Hash_AddInsensitive(filesystemhash, zip->files[i].name, &zip->files[i]);
-			fs_hash_files++;
-		}
-		else
-			fs_hash_dups++;
+		FS_IndexFile(zip->files[i].name, &zip->files[i]);
 	}
 }
 
@@ -473,9 +467,14 @@ static int FSZIP_EnumerateFiles (void *handle, char *match, int (*func)(char *, 
 
 	for (num = 0; num < zip->numfiles; num++)
 	{
-		if (wildcmp(match, zip->files[num].name))
+		// Keep legacy lowercase enumeration without changing the indexed spelling.
+		char name[MAX_QPATH];
+
+		strlcpy(name, zip->files[num].name, sizeof(name));
+		Q_strlwr(name);
+		if (wildcmp(match, name))
 		{
-			if (!func(zip->files[num].name, zip->files[num].filelen, parm))
+			if (!func(name, zip->files[num].filelen, parm))
 				return false;
 		}
 	}
@@ -483,54 +482,28 @@ static int FSZIP_EnumerateFiles (void *handle, char *match, int (*func)(char *, 
 	return true;
 }
 
+// A map package has no use for zip64, so archives opened through a VFS handle
+// are held to the classic zip limit, which also bounds their file table.
+#define FSZIP_MAX_VFS_ENTRIES 65535
+
 // A central directory entry takes at least this many bytes of the archive.
 #define FSZIP_MIN_CENTRAL_ENTRY_SIZE 46
 
-/*
-=================
-COM_LoadZipFile
-
-Takes an explicit (not game tree related) path to a pak file.
-
-Loads the header and directory, adding the files at the beginning
-of the list so they override previous pack files. Entries whose name
-or size doesn't fit a packfile_t are left out. An archive whose end
-record counts more entries than its size can hold is refused.
-=================
-*/
-static void *FSZIP_LoadZipFile(vfsfile_t *packhandle, const char *desc)
+// The table allocation stays put so a rebuild cannot invalidate its storage.
+// Existing streams retain their central-directory offsets and resume normally.
+qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsigned long size))
 {
-	int i, r, numentries;
-
-	zipfile_t *zip;
+	zipfile_t *zip = handle;
 	packfile_t *pf;
-	zlib_filefunc_def *funcs = NULL;
-	unz_global_info64 info;
+	int i, r;
 
-	zip   = (zipfile_t *) Q_calloc(1, sizeof(*zip));
-	strlcpy (zip->filename, desc, sizeof (zip->filename));
-	FSZIP_CreteFileFuncs(&(zip->zlib_funcs));
-	zip->raw = packhandle;
-	if (FSMMAP_IsMemoryMapped(packhandle)) {
-		zip->zlib_funcs.opaque = packhandle;
-		funcs = &zip->zlib_funcs;
+	if (zip->currentfile) {
+		unzCloseCurrentFile(zip->handle);
+		zip->currentfile = NULL;
 	}
-	zip->handle = unzOpen2(desc, funcs);
-	if (!zip->handle) goto fail;
-
-	if (unzGetGlobalInfo64(zip->handle, &info) != UNZ_OK)
-		goto fail;
-	// the second bound keeps the file table's size in an int, so it can't
-	// wrap a 32-bit size_t either
-	if (info.number_entry > VFS_GETLEN(packhandle) / FSZIP_MIN_CENTRAL_ENTRY_SIZE || info.number_entry > INT_MAX / sizeof(packfile_t)) {
-		Com_Printf("%s: corrupt zip archive with %llu entries\n", desc, (unsigned long long)info.number_entry);
-		goto fail;
-	}
-	numentries = (int)info.number_entry;
-
-	zip->files = Q_malloc(numentries * sizeof(packfile_t));
+	zip->numfiles = 0;
 	if (unzGoToFirstFile(zip->handle) != UNZ_OK) goto fail;
-	for (i = 0; i < numentries; i++) {
+	for (i = 0; i < zip->maxfiles; i++) {
 		unz_file_info64 file_info;
 
 		pf = &zip->files[zip->numfiles];
@@ -539,10 +512,16 @@ static void *FSZIP_LoadZipFile(vfsfile_t *packhandle, const char *desc)
 
 		// minizip leaves a name that doesn't fit unterminated
 		if (file_info.size_filename < sizeof(pf->name) && file_info.uncompressed_size <= INT_MAX) {
-			Q_strlwr(pf->name);
-			pf->filelen = (int)file_info.uncompressed_size;
-			pf->filepos = unzGetOffset(zip->handle); // VFS-FIXME: Need to verify this
-			zip->numfiles++;
+			// Restricted map packages are filtered and mounted in lowercase.
+			if (accept) {
+				Q_strlwr(pf->name);
+			}
+			if (!accept || accept(pf->name, (unsigned long)file_info.uncompressed_size)) {
+				pf->filelen = (int)file_info.uncompressed_size;
+				// relative to the archive, so data in front of it doesn't matter
+				pf->filepos = unzGetOffset(zip->handle);
+				zip->numfiles++;
+			}
 		}
 
 		r = unzGoToNextFile (zip->handle);
@@ -552,6 +531,46 @@ static void *FSZIP_LoadZipFile(vfsfile_t *packhandle, const char *desc)
 			goto fail;
 		}
 	}
+
+	return true;
+
+fail:
+	zip->numfiles = 0;
+	return false;
+}
+
+// Returns a handle that owns raw, or NULL, leaving raw to the caller. With
+// through_vfs minizip reads the archive through raw, else it opens desc by path.
+static void *FSZIP_Open(vfsfile_t *raw, const char *desc, qbool through_vfs, qbool (*accept)(const char *name, unsigned long size))
+{
+	int numentries;
+
+	zipfile_t *zip;
+	unz_global_info64 info;
+
+	zip   = (zipfile_t *) Q_calloc(1, sizeof(*zip));
+	strlcpy (zip->filename, desc, sizeof (zip->filename));
+	FSZIP_CreteFileFuncs(&(zip->zlib_funcs));
+	zip->zlib_funcs.opaque = raw;
+	zip->raw = raw;
+	zip->handle = unzOpen2(desc, through_vfs ? &zip->zlib_funcs : NULL);
+	if (!zip->handle) goto fail;
+
+	if (unzGetGlobalInfo64(zip->handle, &info) != UNZ_OK)
+		goto fail;
+	if (through_vfs && info.number_entry > FSZIP_MAX_VFS_ENTRIES)
+		goto fail;
+	// the second bound keeps the file table's size in an int, so it can't
+	// wrap a 32-bit size_t either
+	if (info.number_entry > VFS_GETLEN(raw) / FSZIP_MIN_CENTRAL_ENTRY_SIZE || info.number_entry > INT_MAX / sizeof(packfile_t)) {
+		Com_Printf("%s: corrupt zip archive with %llu entries\n", desc, (unsigned long long)info.number_entry);
+		goto fail;
+	}
+	numentries = (int)info.number_entry;
+
+	zip->files = Q_malloc(numentries * sizeof(packfile_t));
+	zip->maxfiles = numentries;
+	if (!FSZIP_RefreshFilter(zip, accept)) goto fail;
 
 	zip->references = 1;
 	zip->currentfile = NULL;
@@ -565,6 +584,20 @@ fail:
 	Q_free(zip->files);
 	Q_free(zip);
 	return NULL;
+}
+
+// The OpenNew slot for pk3 and pk4 files, including built-in memory archives.
+static void *FSZIP_LoadZipFile(vfsfile_t *packhandle, const char *desc)
+{
+	return FSZIP_Open(packhandle, desc, FSMMAP_IsMemoryMapped(packhandle), NULL);
+}
+
+// Opens the zip read through file, which may have other data in front of it.
+// accept, if set, gets each entry's lowercased name and size, false drops it.
+// Returns a zipfilefuncs handle that owns file, or NULL, leaving file to the caller.
+void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, unsigned long size))
+{
+	return FSZIP_Open(file, desc, true, accept);
 }
 
 searchpathfuncs_t zipfilefuncs = {

@@ -13,6 +13,8 @@ PR1VM_UnLoad and removal of the commands.
 #include "keys.h"
 #include "pr1vm.h"
 #include "csqc_client.h"
+#include "csqc_vm.h"
+#include "menuqc.h"
 #include "r_part_script.h"
 #include "pmove.h"
 #include "qsound.h"
@@ -46,14 +48,11 @@ PR1VM_UnLoad and removal of the commands.
 // CSQC_MAX_EDICTS-slot arena (~16 MB at 1024 fields) cannot overflow.
 #define CSQC_MAX_BUILTINS		1024
 #define CSQC_MAX_ENTITYFIELDS	1024
+#define CSQC_PROGS_LABEL		"CSQC: csprogs.dat" // loader rejection messages
 
-// Client string tables + temp-string table of the client VM instance. Kept outside
-// the shared pr1vm_t (the core only holds pointers to them in vm->) so the shared
-// core carries no client data/logic.
-//
-// Temp strings are garbage-collected: every string result is an exact-size heap
-// copy in a growable table, encoded as -(CSQC_TEMP_BASE + index) - a range the
-// shared PR1VM_GetString never resolves (it returns NULL for num <= -2*MAX_PRSTR),
+// Temp strings are garbage-collected: every string result is a heap copy padded to
+// a multiple of 4 bytes in a growable table, encoded as -(CSQC_TEMP_BASE + index) - a
+// range the shared PR1VM_GetString never resolves (NULL for num <= -2*MAX_PRSTR),
 // so only CSQC_Client_GetString decodes it. Strings are not overwritten by later
 // results; unreferenced ones are freed by CSQC_Client_StringGC after an outermost
 // VM call (conservative scan of the globals and the edict arena). strtbl/numstr
@@ -61,20 +60,7 @@ PR1VM_UnLoad and removal of the commands.
 #define CSQC_TEMP_BASE			(2 * MAX_PRSTR)
 #define CSQC_TEMP_MAX			(1 << 20)	// hard cap on live temp strings (allocation failure -> null string)
 #define CSQC_TEMP_GC_MIN		4096		// do not collect below this many live strings
-typedef struct csqc_strpool_s {
-	char *strtbl[MAX_PRSTR];
-	char *newstrtbl[MAX_PRSTR];
-	int numstr;
-	// Temp-string table: tmp[0..tmphigh) slots, NULL = free (index on tmpfree).
-	char **tmp;
-	byte *tmpmark;  // GC mark per slot (sized maxtmp)
-	int *tmpfree;  // free-slot stack below tmphigh
-	int numtmpfree;
-	int tmphigh;  // slots ever handed out (high-water mark)
-	int maxtmp;   // allocated capacity of tmp/tmpmark/tmpfree
-	int numtmp;   // live temp strings
-	int gc_threshold; // collect when numtmp exceeds this
-} csqc_strpool_t;
+#define CSQC_TEMP_GC_MINBYTES	(16 << 20)	// unless they hold more bytes than this
 
 typedef struct csqc_client_state_s {
 	pr1vm_t vm;
@@ -116,6 +102,7 @@ typedef struct csqc_client_state_s {
 	int f_movetype, f_flags, f_gravity, f_pmove_flags;
 	int f_modelindex, f_skin; // #371 player/delta bridge (raw state fields)
 	int f_frame, f_effects, f_colormap, f_drawmask; // #371 bridge (raw state fields)
+	int f_frame1time, f_frame2time; // #371 bridge frame blend (or -1)
 	int f_think, f_nextthink; // think-loop: .think/.nextthink fields (or -1)
 	// No player entities are fabricated for the module; only player_localentnum
 	// is published.
@@ -145,10 +132,8 @@ typedef struct csqc_client_state_s {
 	int numcmds; // number of module-registered commands
 	int maxcmds; // cmds capacity (dynamic)
 	char **cmds;  // Q_malloc: module command names (removed on unload)
-	// Edict arena of the client instance. Q_malloc; freed in Disconnect/Load-start;
-	// bound into vm->edicts/game_edicts (entity opcodes).
-	edict_t *edicts;
-	byte *game_edicts;
+	// Edict arena of the client instance; freed in Disconnect/Load-start.
+	csqcvm_ents_t ents;
 	// Heap-owned csprogs.dat buffer (FS_LoadGameHeapFile). vm->progs/strings/globals
 	// reference it, so it must outlive the module; freed on unload (Disconnect)
 	// and on load failure.
@@ -184,7 +169,6 @@ typedef struct csqc_dl_state_s {
 
 static csqc_dl_state_t s_dl;
 
-static qbool PR1VM_LoadClientV6(pr1vm_t *vm, const byte *data, int filesize);
 #ifdef CSQC_DEBUG
 static void PR1VM_CSQCSmoke_f(void);
 static void CSQC_Client_ProgsCheck_f(void);
@@ -196,13 +180,15 @@ static void CSQC_Client_DlCheck_f(void);
 =================
 CSQC_Client_AllocTemp
 
-Copy s into a free temp-table slot and return its encoded string_t, or 0 (null
-string) when the table is at CSQC_TEMP_MAX.
+Copy len bytes of s into a free temp-table slot and return its encoded string_t,
+or 0 (null string) when the table is at CSQC_TEMP_MAX.
 =================
 */
-static int CSQC_Client_AllocTemp(csqc_strpool_t *pool, const char *s)
+static int CSQC_Client_AllocTemp(csqc_strpool_t *pool, const char *s, size_t len)
 {
-	size_t len = strlen(s) + 1;
+	// Q_malloc zero-fills the NUL and the padding to a multiple of 4 bytes, which a
+	// read by size may cover.
+	size_t size = (len + 4) & ~(size_t)3;
 	int idx;
 
 	if (pool->numtmpfree > 0) {
@@ -220,6 +206,7 @@ static int CSQC_Client_AllocTemp(csqc_strpool_t *pool, const char *s)
 				newmax = CSQC_TEMP_MAX;
 			}
 			pool->tmp = (char **)Q_realloc(pool->tmp, (size_t)newmax * sizeof(*pool->tmp));
+			pool->tmpsize = (size_t *)Q_realloc(pool->tmpsize, (size_t)newmax * sizeof(*pool->tmpsize));
 			pool->tmpmark = (byte *)Q_realloc(pool->tmpmark, (size_t)newmax);
 			pool->tmpfree = (int *)Q_realloc(pool->tmpfree, (size_t)newmax * sizeof(*pool->tmpfree));
 			pool->maxtmp = newmax;
@@ -227,8 +214,10 @@ static int CSQC_Client_AllocTemp(csqc_strpool_t *pool, const char *s)
 		idx = pool->tmphigh++;
 	}
 
-	pool->tmp[idx] = (char *)Q_malloc(len);
+	pool->tmp[idx] = (char *)Q_malloc(size);
 	memcpy(pool->tmp[idx], s, len);
+	pool->tmpsize[idx] = size;
+	pool->tmpbytes += size;
 	pool->numtmp++;
 	return -(CSQC_TEMP_BASE + idx);
 }
@@ -249,7 +238,7 @@ static char *CSQC_Client_TempString(const csqc_strpool_t *pool, int num)
 }
 
 // Free every temp string and the table itself (module load / unload / disconnect).
-static void CSQC_Client_FreeTempStrings(csqc_strpool_t *pool)
+void CSQC_Client_FreeTempStrings(csqc_strpool_t *pool)
 {
 	int i;
 
@@ -257,13 +246,28 @@ static void CSQC_Client_FreeTempStrings(csqc_strpool_t *pool)
 		Q_free(pool->tmp[i]);
 	}
 	Q_free(pool->tmp);
+	Q_free(pool->tmpsize);
 	Q_free(pool->tmpmark);
 	Q_free(pool->tmpfree);
 	pool->tmp = NULL;
+	pool->tmpsize = NULL;
 	pool->tmpmark = NULL;
 	pool->tmpfree = NULL;
 	pool->numtmpfree = pool->tmphigh = pool->maxtmp = pool->numtmp = 0;
 	pool->gc_threshold = 0;
+	pool->tmpbytes = pool->gc_bytes = 0;
+	// The next module starts without the tokens of this one.
+	Q_free(pool->tokens);
+	pool->tokens = NULL;
+}
+
+void CSQC_Client_BindStringPool(pr1vm_t *vm, csqc_strpool_t *pool)
+{
+	// host_udata is the pool back-pointer for PR1VM_ClientSetString.
+	vm->host_udata = pool;
+	vm->strtbl = pool->strtbl;
+	vm->newstrtbl = pool->newstrtbl;
+	vm->numstr = &pool->numstr;
 }
 
 /*
@@ -303,7 +307,29 @@ void PR1VM_ClientSetString(pr1vm_t *vm, int *address, char *s)
 	}
 
 	// Lives until the GC finds no reference to it (CSQC_Client_StringGC).
-	*address = CSQC_Client_AllocTemp(pool, s);
+	*address = CSQC_Client_AllocTemp(pool, s, strlen(s));
+}
+
+// As PR1VM_ClientSetString, but "" becomes a temp string that tests true.
+void PR1VM_ClientSetNonNullString(pr1vm_t *vm, int *address, char *s)
+{
+	csqc_strpool_t *pool = (csqc_strpool_t *)vm->host_udata;
+
+	if (address && s && !s[0] && pool) {
+		*address = CSQC_Client_AllocTemp(pool, s, 0);
+		return;
+	}
+	PR1VM_ClientSetString(vm, address, s);
+}
+
+void PR1VM_ClientSetTempBytes(pr1vm_t *vm, int *address, const char *data, size_t len)
+{
+	csqc_strpool_t *pool = (csqc_strpool_t *)vm->host_udata;
+
+	if (!address) {
+		return;
+	}
+	*address = pool && data ? CSQC_Client_AllocTemp(pool, data, len) : 0;
 }
 
 // Free every temp string of the instance pool (strzone results included). Must run
@@ -331,50 +357,32 @@ static unsigned int s_last_seq; // seq of the last write (0 = none yet)
 // Updated in CSQC_Client_InputFrame.
 static unsigned int s_ccframe; // 0 = no cmd built yet
 
-// #460-469: string-buffer pool (DP). Growable, handle = slot + 1. str[i] == NULL is
-// a hole (bufstr_free); num is the length including holes (buf_getsize), cap is
-// the allocated length.
-typedef struct
+// One string buffer. str[i] == NULL is a hole (bufstr_free); num is the length
+// including holes (buf_getsize), cap is the allocated length.
+typedef struct csqc_buf_s
 {
 	qbool inuse;
 	int num;
 	int cap;
 	char **str;
 } csqc_buf_t;
-static csqc_buf_t *s_bufs;
-static int s_numbufs;
 
 // #346 setsensitivityscaler: temporary mouse-sensitivity multiplier (zoom).
 // Stored by the module; applied in in_sdl2.c.
 static float s_sens_scale = 1;
 
-// #343 setcursormode: the module's cursor state. While usecursor=1 and the module
-// is active in-game (CSQC_Client_CSQCCursor), the mouse is free (vid_sdl2 does not
-// hand it to the OS cursor) and SCR_DrawCursor draws the module's cursor.
-typedef struct
-{
-	qbool usecursor;
-	char cursorimage[MAX_QPATH];
-	float hotspot[2];
-	float scale;
-} csqc_cursormode_t;
-static csqc_cursormode_t s_cursormode;
-
-// Client edict arena: an arbitrary slot pool; the server number lives in .entnum
+// What the csprogs VM keeps for a slot of its edict arena (s_csqc.ents) besides its
+// use: the server number lives in .entnum
 // (map s_numslot: number->slot). Slot 0 = world. s_own - entity owned by the
 // module (spawn, or a network entity handed over on remove / self change). A
 // remove() of an owned slot drops its mapping; a remove() of an engine-owned
 // network slot frees it but keeps the mapping (see CSQC_Client_EntFree).
-static qbool s_used[CSQC_MAX_EDICTS];
 static qbool s_own[CSQC_MAX_EDICTS];
 static int s_numslot[CSQC_MAX_NUM];
 // Reverse map slot->number. Invariant: s_numslot[N] must not outlive the slot's
 // reuse - otherwise the engine would take a stale slot. (A network slot freed by
 // the module's remove() stays mapped until AllocSlot reuses it.)
 static int s_slotnum[CSQC_MAX_EDICTS];
-// Module time (CSQC_Client_TimeNow) at which a slot was freed, 0 = never/instantly
-// freed; drives the delayed reuse in CSQC_Client_AllocSlot.
-static double s_freetime[CSQC_MAX_EDICTS];
 // Bumped on every allocation of a slot, so a caller can tell the entity it set as
 // self from an unrelated one that reused the slot (CSQC_Client_RemapAfterUpdate).
 static unsigned int s_allocseq[CSQC_MAX_EDICTS];
@@ -443,34 +451,30 @@ qbool CSQC_Client_AllowWireModelName(const char *name)
 // never written to config.cfg (CVAR_MOD_CREATED), cap the count and delete them on
 // module unload. A hostile module could otherwise create unbounded cvars or names
 // with metacharacters that end up in the user config.
-#define CSQC_MAX_MODULE_CVARS 256
-static char s_module_cvars[CSQC_MAX_MODULE_CVARS][128];
+static char *s_module_cvars[CSQCVM_MAX_CVARS];
 static int s_module_cvar_count;
 
-static qbool CSQC_Client_ValidModuleCvarName(const char *name)
+qbool CSQCVM_ValidName(const char *name)
 {
-	static const char *bad = "\" ;$\\^";
-	int i;
+	const unsigned char *s = (const unsigned char *)name;
+	int len;
 
-	if (!name || !name[0] || strlen(name) >= 128) {
+	if (!s) {
 		return false;
 	}
-	if (strchr(name, '\r') || strchr(name, '\n') || strchr(name, '\t')) {
-		return false;
-	}
-	for (i = 0; bad[i]; i++) {
-		if (strchr(name, bad[i])) {
+	for (len = 0; s[len]; len++) {
+		if (len >= CSQCVM_MAX_NAME - 1 || s[len] <= ' ' || strchr("\"$;^\\", s[len])) {
 			return false;
 		}
 	}
-	return true;
+	return len > 0;
 }
 
-qbool CSQC_Client_RegisterModuleCvar(const char *name)
+static qbool CSQC_Client_RegisterModuleCvar(const char *name)
 {
 	int i;
 
-	if (!CSQC_Client_ValidModuleCvarName(name)) {
+	if (!CSQCVM_ValidName(name)) {
 		return false;
 	}
 	for (i = 0; i < s_module_cvar_count; i++) {
@@ -478,12 +482,16 @@ qbool CSQC_Client_RegisterModuleCvar(const char *name)
 			return true;
 		}
 	}
-	if (s_module_cvar_count >= CSQC_MAX_MODULE_CVARS) {
+	if (s_module_cvar_count >= CSQCVM_MAX_CVARS) {
 		return false;
 	}
-	strlcpy(s_module_cvars[s_module_cvar_count], name, 128);
-	s_module_cvar_count++;
+	s_module_cvars[s_module_cvar_count++] = Q_strdup(name);
 	return true;
+}
+
+cvar_t *CSQC_Client_CreateModuleCvar(const char *name, const char *value)
+{
+	return CSQC_Client_RegisterModuleCvar(name) ? Cvar_Create(name, value, CVAR_MOD_CREATED) : NULL;
 }
 
 void CSQC_Client_ClearModuleCvars(void)
@@ -492,6 +500,7 @@ void CSQC_Client_ClearModuleCvars(void)
 
 	for (i = 0; i < s_module_cvar_count; i++) {
 		Cvar_Delete(s_module_cvars[i]);
+		Q_free(s_module_cvars[i]);
 	}
 	s_module_cvar_count = 0;
 }
@@ -606,32 +615,50 @@ static void CSQC_Client_RestoreCvars(void)
 	s_num_cvar_changes = s_max_cvar_changes = 0;
 }
 
-// Module globals named autocvar_<cvar>, kept equal to the cvar's value. The names point
-// into the module's strings, so the list is cleared before unload. Cvars created for
-// them outlive the module; the cap counts those one module load creates.
+// Cvars created for autocvar_ globals outlive the module; the cap counts those one
+// module load creates.
 #define CSQC_MAX_AUTOCVARS 256
-typedef struct {
+static int s_autocvars_created;
+
+static cvar_t *CSQC_Client_CreateAutocvar(const char *name, const char *value)
+{
+	if (s_autocvars_created >= CSQC_MAX_AUTOCVARS || !CSQCVM_ValidName(name) ||
+		Cmd_Exists((char *)name) || Cmd_FindAlias(name)) {
+		return NULL;
+	}
+	s_autocvars_created++;
+	return Cvar_Create(name, value, CVAR_MOD_CREATED);
+}
+
+typedef struct csqcvm_autocvar_s {
 	const char *name;
 	int ofs;
 	int type;
-} csqc_autocvar_t;
-static csqc_autocvar_t *s_autocvars;
-static int s_numautocvars;
-static int s_maxautocvars;
-static int s_autocvars_created;
+} csqcvm_autocvar_t;
 
-static void CSQC_Client_ClearAutocvars(void)
+void CSQCVM_ClearAutocvars(csqc_strpool_t *pool)
 {
-	Q_free(s_autocvars);
-	s_numautocvars = s_maxautocvars = s_autocvars_created = 0;
+	Q_free(pool->autocvars);
+	pool->numautocvars = pool->maxautocvars = 0;
 }
 
-static void CSQC_Client_AutocvarApply(pr1vm_t *vm, const csqc_autocvar_t *ac, const cvar_t *var)
+// False when the module may not read the cvar. A string global is null then, and one of a
+// set_tp cvar is cleared: it may hold the value of an earlier cvar with that name.
+static qbool CSQCVM_AutocvarApply(pr1vm_t *vm, const csqcvm_autocvar_t *ac, const cvar_t *var)
 {
 	float *g = &vm->globals[ac->ofs];
 
+	if (CSQCVM_CvarReadGuarded(vm, var)) {
+		if (ac->type == ev_string || var->teamplay) {
+			memset(g, 0, (ac->type == ev_vector ? 3 : 1) * sizeof(*g));
+		}
+		return false;
+	}
 	if (ac->type == ev_float) {
 		g[0] = var->value;
+	}
+	else if (ac->type == CSQCVM_EV_INTEGER) {
+		*(int *)g = var->integer;
 	}
 	else if (ac->type == ev_vector) {
 		const char *s = var->string;
@@ -662,10 +689,13 @@ static void CSQC_Client_AutocvarApply(pr1vm_t *vm, const csqc_autocvar_t *ac, co
 			PR1VM_ClientSetString(vm, (int *)g, var->string);
 		}
 	}
+	return true;
 }
 
-static void CSQC_Client_FindAutocvars(pr1vm_t *vm)
+void CSQCVM_FindAutocvars(pr1vm_t *vm)
 {
+	csqc_strpool_t *pool = (csqc_strpool_t *)vm->host_udata;
+	csqcvm_autocvar_t ac;
 	int i;
 
 	for (i = 0; i < vm->progs->numglobaldefs; i++) {
@@ -700,54 +730,65 @@ static void CSQC_Client_FindAutocvars(pr1vm_t *vm)
 				value = "";
 			}
 		}
+		else if (type == CSQCVM_EV_INTEGER) {
+			snprintf(buf, sizeof(buf), "%d", *(int *)g);
+			value = buf;
+		}
 		else {
 			continue;
 		}
 
 		var = Cvar_Find(name);
-		if (var && CSQC_CvarReadDenied(name)) {
-			if (type == ev_string) {
-				*(int *)g = 0;
-			}
-			continue;
+		if (var) {
+			var->flags &= ~CVAR_TEMP; // a value from the config, still in use after start-up
 		}
-		if (!var) {
-			if (s_autocvars_created >= CSQC_MAX_AUTOCVARS || !CSQC_Client_ValidModuleCvarName(name) ||
-				Cmd_Exists((char *)name) || Cmd_FindAlias(name)) {
+		else {
+			var = pool->rules->create_autocvar(name, value);
+			if (!var) {
 				continue;
 			}
-			var = Cvar_Create(name, value, CVAR_MOD_CREATED);
-			s_autocvars_created++;
+		}
+		ac.name = name;
+		ac.ofs = def->ofs;
+		ac.type = type;
+		if (!CSQCVM_AutocvarApply(vm, &ac, var)) {
+			continue;
 		}
 
-		if (s_numautocvars >= s_maxautocvars) {
-			s_maxautocvars = s_maxautocvars ? s_maxautocvars * 2 : 16;
-			s_autocvars = (csqc_autocvar_t *)Q_realloc(s_autocvars, (size_t)s_maxautocvars * sizeof(*s_autocvars));
+		if (pool->numautocvars >= pool->maxautocvars) {
+			pool->maxautocvars = pool->maxautocvars ? pool->maxautocvars * 2 : 16;
+			pool->autocvars = (csqcvm_autocvar_t *)Q_realloc(pool->autocvars, (size_t)pool->maxautocvars * sizeof(*pool->autocvars));
 		}
-		s_autocvars[s_numautocvars].name = name;
-		s_autocvars[s_numautocvars].ofs = def->ofs;
-		s_autocvars[s_numautocvars].type = type;
-		CSQC_Client_AutocvarApply(vm, &s_autocvars[s_numautocvars], var);
-		s_numautocvars++;
+		pool->autocvars[pool->numautocvars++] = ac;
+	}
+}
+
+void CSQCVM_AutocvarChanged(pr1vm_t *vm, const cvar_t *var)
+{
+	csqc_strpool_t *pool = (csqc_strpool_t *)vm->host_udata;
+	int i;
+
+	for (i = 0; i < pool->numautocvars; i++) {
+		if (!strcasecmp(pool->autocvars[i].name, var->name)) {
+			CSQCVM_AutocvarApply(vm, &pool->autocvars[i], var);
+		}
 	}
 }
 
 void CSQC_Client_CvarChanged(cvar_t *var)
 {
-	int i;
+	if (s_csqc.strpool.numautocvars && !s_csqc.errored) {
+		CSQCVM_AutocvarChanged(&s_csqc.vm, var);
+	}
+}
 
-	if (!s_numautocvars || s_csqc.errored || !var) {
-		return;
-	}
-	for (i = 0; i < s_numautocvars; i++) {
-		if (strcasecmp(s_autocvars[i].name, var->name)) {
-			continue;
-		}
-		if (CSQC_CvarReadDenied(var->name)) {
-			return;
-		}
-		CSQC_Client_AutocvarApply(&s_csqc.vm, &s_autocvars[i], var);
-	}
+qbool CSQC_Client_HandlesMovementSounds(void)
+{
+	// Upstream CSQC has no native predicted movement audio. Keep that behavior
+	// while a module owns the scene: it may predict sounds itself, otherwise
+	// the server supplies them. HUD-only modules without a scene leave native
+	// prediction in control. No module-specific global or cvar is required.
+	return CSQC_Client_SceneActive();
 }
 
 qbool CSQC_Client_AllowModuleSound(const char *name)
@@ -769,6 +810,24 @@ qbool CSQC_Client_AllowModuleSound(const char *name)
 	s_module_sound_count++;
 	return true;
 }
+
+static void CSQC_Client_LimitMessage(const char *fmt, ...)
+{
+	char msg[1024];
+	va_list args;
+
+	va_start(args, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, args);
+	va_end(args);
+	Con_DPrintf("%s", msg);
+}
+
+// The module comes from the server: its cvars and sounds are counted, binds that hold a
+// secret are hidden and the binds it sets are not saved.
+static const csqcvm_rules_t s_csqc_rules = {
+	"CSQC", CSQC_Client_CreateModuleCvar, CSQC_Client_AllowModuleSound, false, CSQC_GetBind, Key_SetBindingModule,
+	CSQC_Client_LimitMessage, CSQC_Client_Abort, CSQC_Client_CreateAutocvar
+};
 
 // Extended CSQC stats 32..255 (clientstat/pointerstat from mvdsv). Standard 0..31
 // live in cl.stats[] (client struct); extended ones are stored here (see
@@ -1197,7 +1256,7 @@ void CSQC_Client_DrawText(float x, float y, const char *text, int r, int g, int 
 	static char buf[16384];
 	static clrinfo_t colors[CSQC_TEXT_MAX_COLORS];
 	int numcolors = 1;
-	if (!text) {
+	if (!text || MenuQC_DrawBlocked()) {
 		return;
 	}
 	// scale is size.x/8 (0 => 1). The text starts in the module's color; its
@@ -1207,7 +1266,7 @@ void CSQC_Client_DrawText(float x, float y, const char *text, int r, int g, int 
 	colors[0].c = RGBA_TO_COLOR(bound(0, r, 255), bound(0, g, 255), bound(0, b, 255), 255);
 	colors[0].i = 0;
 	CSQC_Client_TranslateMarkup(text, buf, sizeof(buf), colors, CSQC_TEXT_MAX_COLORS, &numcolors);
-	Draw_SForceColoredAlphaString(x, y, buf, colors, numcolors, (scale > 0) ? scale : 1, bound(0, alpha, 1), true);
+	Draw_SForceColoredAlphaString(x, y, buf, colors, numcolors, (scale > 0) ? scale : 1, boundf(0, alpha, 1), true);
 }
 
 // Color for the 2D draw helpers (rgb 0..255 bytes, alpha 0..1).
@@ -1215,6 +1274,12 @@ static color_t CSQC_Client_Color(int r, int g, int b, float alpha)
 {
 	return RGBA_TO_COLOR((byte)bound(0, r, 255), (byte)bound(0, g, 255),
 		(byte)bound(0, b, 255), (byte)bound(0, Q_ftoi(alpha * 255.0f + 0.5f), 255));
+}
+
+// Of the draw flag's low two bits, 1 adds the drawing to the screen; 0, 2 and 3 blend it.
+void CSQC_Client_SetDrawFlag(int flag)
+{
+	Draw_SetAdditive((flag & 3) == 1);
 }
 
 /*
@@ -1259,19 +1324,27 @@ scale = size / native size.
 */
 void CSQC_Client_DrawFill(float x, float y, float w, float h, int r, int g, int b, float alpha)
 {
-	if (w <= 0 || h <= 0) {
+	if (w <= 0 || h <= 0 || MenuQC_DrawBlocked()) {
 		return;
 	}
 	if (!CSQC_Client_ClipDest(&x, &y, &w, &h)) {
 		return;
 	}
-	Draw_AlphaRectangleRGB(x, y, w, h, 1, true, CSQC_Client_Color(r, g, b, alpha));
+	// Keep the fill on the screen, so no huge or infinite coordinate reaches the vertices. NaN fails the test.
+	if (!(x < vid.width && y < vid.height && x + w > 0 && y + h > 0)) {
+		return;
+	}
+	w = min(x + w, vid.width) - max(x, 0);
+	h = min(y + h, vid.height) - max(y, 0);
+	x = max(x, 0);
+	y = max(y, 0);
+	Draw_AlphaFillRGBFloat(x, y, w, h, CSQC_Client_Color(r, g, b, alpha));
 }
 
 qbool CSQC_Client_DrawPic(float x, float y, float w, float h, const char *name, int r, int g, int b, float alpha)
 {
 	mpic_t *pic;
-	float sx, sy, a = bound(0, alpha, 1);
+	float sx, sy, a = boundf(0, alpha, 1);
 	float dx, dy, dw, dh, srcx, srcy, srcw, srch;
 	if (!name || !name[0] || !CSQC_Client_PicSafe(name)) {
 		return false;
@@ -1280,18 +1353,15 @@ qbool CSQC_Client_DrawPic(float x, float y, float w, float h, const char *name, 
 	if (!pic) {
 		return false;
 	}
+	if (MenuQC_DrawBlocked()) {
+		return true;
+	}
 	// #322: a negative size means mirroring. Signed scale_x/y flips the texture;
 	// clip is not applied (a negative dest breaks the intersection).
 	if (w < 0 || h < 0) {
 		sx = w / (float)pic->width;
 		sy = h / (float)pic->height;
-		if (r == 255 && g == 255 && b == 255) {
-			Draw_SAlphaSubPic2(x, y, pic, 0, 0, pic->width, pic->height, sx, sy, a);
-		}
-		else {
-			Draw_SColoredSubPic2(x, y, pic, 0, 0, pic->width, pic->height, sx, sy,
-				bound(0, r, 255), bound(0, g, 255), bound(0, b, 255), a);
-		}
+		Draw_SColoredSubPicFloat(x, y, pic, 0, 0, pic->width, pic->height, sx, sy, r, g, b, a);
 		return true;
 	}
 	if (w == 0 || h == 0) {
@@ -1312,22 +1382,16 @@ qbool CSQC_Client_DrawPic(float x, float y, float w, float h, const char *name, 
 	srcy = (dy - y) / sy;
 	srcw = dw / sx;
 	srch = dh / sy;
-	if (r == 255 && g == 255 && b == 255) {
-		Draw_SAlphaSubPic2(dx, dy, pic, Q_ftoi(srcx), Q_ftoi(srcy), Q_ftoi(srcw), Q_ftoi(srch), sx, sy, a);
-	}
-	else {
-		Draw_SColoredSubPic2(dx, dy, pic, Q_ftoi(srcx), Q_ftoi(srcy), Q_ftoi(srcw), Q_ftoi(srch), sx, sy,
-			bound(0, r, 255), bound(0, g, 255), bound(0, b, 255), a);
-	}
+	Draw_SColoredSubPicFloat(dx, dy, pic, srcx, srcy, srcw, srch, sx, sy, r, g, b, a);
 	return true;
 }
 
 void CSQC_Client_DrawSubPic(float x, float y, float w, float h, const char *name, float srcx, float srcy, float srcw, float srch, int r, int g, int b, float alpha)
 {
 	mpic_t *pic;
-	float a = bound(0, alpha, 1);
+	float a = boundf(0, alpha, 1);
 	float dx, dy, dw, dh, nsx, nsy, nsw, nsh, ssx, ssy;
-	if (!name || !name[0] || srcw <= 0 || srch <= 0 || !CSQC_Client_PicSafe(name)) {
+	if (!name || !name[0] || srcw <= 0 || srch <= 0 || MenuQC_DrawBlocked() || !CSQC_Client_PicSafe(name)) {
 		return;
 	}
 	pic = Draw_CachePicSafe(name, false, false);
@@ -1335,7 +1399,7 @@ void CSQC_Client_DrawSubPic(float x, float y, float w, float h, const char *name
 		return;
 	}
 	// #328: srcpos/srcsize are normalized (0..1) texture coordinates.
-	// Draw_SAlphaSubPic2 takes the source rect in pixels, so scale it up first.
+	// Draw_SColoredSubPicFloat takes the source rect in texels, so scale it up first.
 	srcx *= pic->width;
 	srcy *= pic->height;
 	srcw *= pic->width;
@@ -1344,13 +1408,7 @@ void CSQC_Client_DrawSubPic(float x, float y, float w, float h, const char *name
 	if (w < 0 || h < 0) {
 		ssx = w / srcw;
 		ssy = h / srch;
-		if (r == 255 && g == 255 && b == 255) {
-			Draw_SAlphaSubPic2(x, y, pic, Q_ftoi(srcx), Q_ftoi(srcy), Q_ftoi(srcw), Q_ftoi(srch), ssx, ssy, a);
-		}
-		else {
-			Draw_SColoredSubPic2(x, y, pic, Q_ftoi(srcx), Q_ftoi(srcy), Q_ftoi(srcw), Q_ftoi(srch), ssx, ssy,
-				bound(0, r, 255), bound(0, g, 255), bound(0, b, 255), a);
-		}
+		Draw_SColoredSubPicFloat(x, y, pic, srcx, srcy, srcw, srch, ssx, ssy, r, g, b, a);
 		return;
 	}
 	if (w == 0 || h == 0) {
@@ -1370,13 +1428,7 @@ void CSQC_Client_DrawSubPic(float x, float y, float w, float h, const char *name
 	nsy = srcy + ((dy - y) / h) * srch;
 	nsw = (dw / w) * srcw;
 	nsh = (dh / h) * srch;
-	if (r == 255 && g == 255 && b == 255) {
-		Draw_SAlphaSubPic2(dx, dy, pic, Q_ftoi(nsx), Q_ftoi(nsy), Q_ftoi(nsw), Q_ftoi(nsh), ssx, ssy, a);
-	}
-	else {
-		Draw_SColoredSubPic2(dx, dy, pic, Q_ftoi(nsx), Q_ftoi(nsy), Q_ftoi(nsw), Q_ftoi(nsh), ssx, ssy,
-			bound(0, r, 255), bound(0, g, 255), bound(0, b, 255), a);
-	}
+	Draw_SColoredSubPicFloat(dx, dy, pic, nsx, nsy, nsw, nsh, ssx, ssy, r, g, b, a);
 }
 
 void CSQC_Client_DrawCharacter(float x, float y, int ch, int r, int g, int b, float alpha, float scale)
@@ -1384,7 +1436,7 @@ void CSQC_Client_DrawCharacter(float x, float y, int ch, int r, int g, int b, fl
 	char buf[2];
 	clrinfo_t color;
 	int c = ch & 0xff;
-	if (c <= 0) {
+	if (c <= 0 || MenuQC_DrawBlocked()) {
 		return;
 	}
 	// One default-font character in the given color (as DrawText).
@@ -1392,12 +1444,12 @@ void CSQC_Client_DrawCharacter(float x, float y, int ch, int r, int g, int b, fl
 	buf[1] = 0;
 	color.c = RGBA_TO_COLOR(bound(0, r, 255), bound(0, g, 255), bound(0, b, 255), 255);
 	color.i = 0;
-	Draw_SForceColoredAlphaString(x, y, buf, &color, 1, (scale > 0) ? scale : 1, bound(0, alpha, 1), true);
+	Draw_SForceColoredAlphaString(x, y, buf, &color, 1, (scale > 0) ? scale : 1, boundf(0, alpha, 1), true);
 }
 
 void CSQC_Client_DrawLine(float x1, float y1, float x2, float y2, float width, int r, int g, int b, float alpha)
 {
-	if (width <= 0) {
+	if (width <= 0 || MenuQC_DrawBlocked()) {
 		return;
 	}
 	Draw_AlphaLineRGB(x1, y1, x2, y2, width, CSQC_Client_Color(r, g, b, alpha));
@@ -1438,7 +1490,7 @@ static int s_drawfontscale_ofs = -1;
 // Invalidate the per-VM drawfontscale offset cache. The client VM address is stable
 // across module reloads, so a cached offset from a previous module would read a
 // foreign/out-of-range global; re-resolve on the next text call.
-static void CSQC_Client_DrawFontScaleReset(void)
+void CSQC_Client_DrawFontScaleReset(void)
 {
 	s_drawfontscale_vm = NULL;
 	s_drawfontscale_ofs = -1;
@@ -1506,7 +1558,7 @@ static qbool CSQC_Client_PicSizeCached(const char *name, int *w, int *h)
 	if (!s_picsize_table) {
 		return false;
 	}
-	size = Hash_Get(s_picsize_table, (char *)name);
+	size = Hash_Get(s_picsize_table, name);
 	if (!size) {
 		return false;
 	}
@@ -1525,7 +1577,7 @@ static void CSQC_Client_PicSizeStore(const char *name, int w, int h)
 	}
 	s_picsize[s_picsize_count].w = w;
 	s_picsize[s_picsize_count].h = h;
-	Hash_Add(s_picsize_table, (char *)name, &s_picsize[s_picsize_count]);
+	Hash_Add(s_picsize_table, name, &s_picsize[s_picsize_count], NULL);
 	s_picsize_count++;
 }
 
@@ -1635,7 +1687,7 @@ void CSQC_Client_DrawRawText(float x, float y, const char *text, int r, int g, i
 	char one[2];
 	const char *p;
 	float xx;
-	if (!text) {
+	if (!text || MenuQC_DrawBlocked()) {
 		return;
 	}
 	// Each character is drawn as a single colored glyph; no markup is interpreted.
@@ -1654,6 +1706,9 @@ state is per frame: CSQC_Client_Update clears it before the module runs.
 */
 void CSQC_Client_SetClipArea(float x, float y, float w, float h)
 {
+	if (MenuQC_DrawBlocked()) {
+		return;
+	}
 	s_clip_x = x;
 	s_clip_y = y;
 	s_clip_w = (w > 0) ? w : 0;
@@ -1663,53 +1718,58 @@ void CSQC_Client_SetClipArea(float x, float y, float w, float h)
 
 void CSQC_Client_ResetClipArea(void)
 {
+	if (MenuQC_DrawBlocked()) {
+		return;
+	}
 	s_clip_on = false;
 }
 
-void CSQC_Client_SetCursorMode(qbool usecursor, const char *image, float hotspot_x, float hotspot_y, float scale)
+void CSQC_Client_SwapClipArea(csqc_cliparea_t *area)
 {
-	// Only stored here; CSQC_Client_CSQCCursor() decides when it takes effect.
-	s_cursormode.usecursor = usecursor;
-	// Without an image argument the previous image/hotspot/scale are kept.
-	if (!image) {
-		return;
-	}
-	strlcpy(s_cursormode.cursorimage, image, sizeof(s_cursormode.cursorimage));
-	s_cursormode.hotspot[0] = hotspot_x;
-	s_cursormode.hotspot[1] = hotspot_y;
-	s_cursormode.scale = (scale > 0) ? scale : 1;
+	csqc_cliparea_t active;
+
+	active.on = s_clip_on;
+	active.x = s_clip_x;
+	active.y = s_clip_y;
+	active.w = s_clip_w;
+	active.h = s_clip_h;
+	s_clip_on = area->on;
+	s_clip_x = area->x;
+	s_clip_y = area->y;
+	s_clip_w = area->w;
+	s_clip_h = area->h;
+	*area = active;
 }
 
-qbool CSQC_Client_CursorRequested(void)
+void CSQCVM_SetCursor(csqcvm_mouse_t *mouse, const char *image, float hotspot_x, float hotspot_y, float scale)
 {
-	return s_cursormode.usecursor;
+	strlcpy(mouse->image, image, sizeof(mouse->image));
+	mouse->hotspot[0] = isfinite(hotspot_x) ? hotspot_x : 0;
+	mouse->hotspot[1] = isfinite(hotspot_y) ? hotspot_y : 0;
+	mouse->scale = scale > 0 && isfinite(scale) ? scale : 1;
 }
-
-// #344: raw mouse motion since the last getmousepos, in vid.conwidth units.
-static float s_mousemove_x, s_mousemove_y;
 
 void CSQC_Client_AccumMouseDelta(float dx, float dy)
 {
-	CSQC_Client_ScaleCursorDelta(&dx, &dy);
-	s_mousemove_x += dx;
-	s_mousemove_y += dy;
+	s_csqc.strpool.mouse.move_x += dx;
+	s_csqc.strpool.mouse.move_y += dy;
 }
 
-void CSQC_Client_TakeMouseDelta(float *x, float *y)
-{
-	*x = s_mousemove_x;
-	*y = s_mousemove_y;
-	s_mousemove_x = s_mousemove_y = 0;
-}
-
+// While true the mouse stays grabbed (vid_sdl2 does not hand it to the OS cursor) and
+// SCR_DrawCursor draws the module's cursor.
 qbool CSQC_Client_CSQCCursor(void)
 {
 	// The module cursor only applies in the game frame (key_game): when the engine
 	// console/menu is open their own cursor/mouse take priority.
-	return s_cursormode.usecursor && s_csqc.loaded && !s_csqc.errored && key_dest == key_game;
+	return s_csqc.strpool.mouse.absolute && s_csqc.loaded && !s_csqc.errored && key_dest == key_game;
 }
 
-// Mouse position/delta are returned in vid.conwidth units (as Draw_* and
+qbool CSQC_Client_MouseFree(void)
+{
+	return MenuQC_HasKeys() ? MenuQC_MouseAbsolute() : IN_MouseTrackingRequired();
+}
+
+// The mouse position and IE_MOUSEDELTA are in vid.conwidth units (as Draw_* and
 // IE_MOUSEABS), while cursor_x/y and mx/my are in render-2D (VID_RenderWidth2D).
 // Same conversion as SCR_UpdateCursor.
 static float CSQC_Client_CursorScaleX(void)
@@ -1760,32 +1820,47 @@ float CSQC_Client_SensitivityScale(void)
 	return s_sens_scale;
 }
 
-void CSQC_Client_DrawCursor(void)
+qbool CSQCVM_DrawCursor(const csqcvm_mouse_t *mouse)
 {
 	extern double cursor_x, cursor_y;
 	mpic_t *pic;
 	float scale, x, y;
 
-	if (!CSQC_Client_CSQCCursor()) {
+	if (!strcmp(mouse->image, "none")) {
+		return true;
+	}
+	if (!mouse->image[0] || !CSQC_Client_PicSafe(mouse->image)) {
+		return false;
+	}
+	pic = Draw_CachePicSafe(mouse->image, false, false);
+	if (!pic) {
+		pic = Draw_CachePicSafe(mouse->image, false, true); // tga/png
+	}
+	if (!pic) {
+		return false;
+	}
+	// The hotspot is the cursor "tip" in image pixels (multiplied by the scale), so the
+	// position points at the click point. The cursor position is in vid.conwidth units
+	// (as Draw_*), while cursor_x/y is in render-2D.
+	scale = (mouse->scale > 0) ? mouse->scale : 1;
+	x = (float)cursor_x * CSQC_Client_CursorScaleX() - mouse->hotspot[0] * scale;
+	y = (float)cursor_y * CSQC_Client_CursorScaleY() - mouse->hotspot[1] * scale;
+	Draw_SColoredSubPic2(x, y, pic, 0, 0, pic->width, pic->height, scale, scale, 255, 255, 255, 1);
+	return true;
+}
+
+void CSQC_Client_DrawCursor(void)
+{
+	extern double cursor_x, cursor_y;
+	const csqcvm_mouse_t *mouse = &s_csqc.strpool.mouse;
+	float scale, x, y;
+
+	if (!CSQC_Client_CSQCCursor() || CSQCVM_DrawCursor(mouse)) {
 		return;
 	}
-	// scale <= 0 -> 1; hotspot is the cursor "tip" in image pixels (multiplied by
-	// the scale), so the position points at the click point. The cursor position
-	// is in vid.conwidth units (as Draw_*), while cursor_x/y is in render-2D.
-	scale = (s_cursormode.scale > 0) ? s_cursormode.scale : 1;
-	x = (float)cursor_x * CSQC_Client_CursorScaleX() - s_cursormode.hotspot[0] * scale;
-	y = (float)cursor_y * CSQC_Client_CursorScaleY() - s_cursormode.hotspot[1] * scale;
-
-	if (s_cursormode.cursorimage[0] && CSQC_Client_PicSafe(s_cursormode.cursorimage)) {
-		pic = Draw_CachePicSafe(s_cursormode.cursorimage, false, false);
-		if (!pic) {
-			pic = Draw_CachePicSafe(s_cursormode.cursorimage, false, true); // tga/png
-		}
-		if (pic) {
-			Draw_SColoredSubPic2(x, y, pic, 0, 0, pic->width, pic->height, scale, scale, 255, 255, 255, 1);
-			return;
-		}
-	}
+	scale = (mouse->scale > 0) ? mouse->scale : 1;
+	x = (float)cursor_x * CSQC_Client_CursorScaleX() - mouse->hotspot[0] * scale;
+	y = (float)cursor_y * CSQC_Client_CursorScaleY() - mouse->hotspot[1] * scale;
 	// No image - default crosshair (visually like the ezquake cursor).
 	{
 		color_t c = RGBA_TO_COLOR(0, 255, 0, 255);
@@ -1813,6 +1888,11 @@ void CSQC_Client_RegisterCommand(const char *cmd)
 		}
 	}
 
+	if (!CSQCVM_ValidName(cmd)) {
+		Con_DPrintf("CSQC: registercommand: not a usable name\n");
+		return;
+	}
+
 	// Reject a name that collides with an existing cvar: commands resolve before
 	// cvars (Cmd_ExecuteString), so a module could otherwise shadow e.g.
 	// rcon_password and intercept the user's cvar input.
@@ -1823,7 +1903,7 @@ void CSQC_Client_RegisterCommand(const char *cmd)
 
 	// Bounded: each command is an engine hash entry that is only freed on unload;
 	// an unbounded module could exhaust memory.
-	if (s_csqc.numcmds >= 256) {
+	if (s_csqc.numcmds >= CSQCVM_MAX_COMMANDS) {
 		Con_DPrintf("CSQC: registercommand: module command cap reached\n");
 		return;
 	}
@@ -1942,6 +2022,29 @@ char *CSQC_Client_GetString(pr1vm_t *vm, int num)
 		return NULL;
 	}
 	return PR1VM_GetString(vm, num);
+}
+
+const char *CSQC_Client_GetStringBytes(pr1vm_t *vm, int num, size_t *count)
+{
+	const csqc_strpool_t *pool;
+	const char *s;
+
+	if (!vm) {
+		return NULL;
+	}
+	if (num <= -CSQC_TEMP_BASE) {
+		pool = (const csqc_strpool_t *)vm->host_udata;
+		if (!(s = CSQC_Client_TempString(pool, num))) {
+			return NULL;
+		}
+		*count = pool->tmpsize[-(num + CSQC_TEMP_BASE)];
+		return s;
+	}
+	if (num <= 0 || !vm->progs || !vm->strings || num >= vm->progs->numstrings) {
+		return NULL;
+	}
+	*count = (size_t)(vm->progs->numstrings - num);
+	return vm->strings + num;
 }
 
 // Client map-uptime and previous cl.time, for frametime =
@@ -2412,6 +2515,8 @@ int CSQC_Client_ModelIndex(const char *name)
 	// "!= 0" means "registered", not "loaded". Tolerant: a found non-model file
 	// becomes a stub instead of Host_Error.
 	m = Mod_ForNameTolerant(name, false);
+	// Not in the map's model lists, which the alias model buffers are built from
+	R_KeepAliasModel(m, r_alias_keeper_csqc);
 	strlcpy(s_modelnames[s_nmodels], name, MAX_QPATH);
 	s_models[s_nmodels] = m;
 	return -(++s_nmodels);
@@ -2434,6 +2539,29 @@ struct model_s *CSQC_Client_ModelForIndex(int idx)
 	return NULL;
 }
 
+// Clip model of an inline ("*N") model in the sign-split index space, else NULL.
+cmodel_t *CSQC_Client_ClipModelForIndex(int idx)
+{
+	const char *name;
+	int num;
+
+	if (!cl.clipmodels[1] || idx == 1) {
+		return NULL;
+	}
+	if (idx > 1 && idx < MAX_MODELS) {
+		return cl.clipmodels[idx];
+	}
+	name = CSQC_Client_ModelNameForIndex(idx);
+	if (!name || name[0] != '*') {
+		return NULL;
+	}
+	num = atoi(name + 1);
+	if (num < 1 || num >= CM_NumInlineModels()) {
+		return NULL;
+	}
+	return CM_InlineModel((char *)name);
+}
+
 /* #334 modelnameforindex: reverse lookup across both index spaces. */
 const char *CSQC_Client_ModelNameForIndex(int idx)
 {
@@ -2451,6 +2579,7 @@ void CSQC_Client_ModelReset(void)
 	memset(s_modelnames, 0, sizeof(s_modelnames));
 	memset(s_models, 0, sizeof(s_models));
 	s_nmodels = 0;
+	R_ReleaseAliasModels(r_alias_keeper_csqc);
 	CSQC_Client_PicSizeReset(); // #318 size cache (per module load)
 	s_viewmodel_type_warned = false;
 }
@@ -2491,6 +2620,7 @@ void CSQC_Client_ModelDownloadFinished(const char *downloadname)
 			continue;
 		}
 		s_models[i] = Mod_ForNameTolerant(s_modelnames[i], false);
+		R_KeepAliasModel(s_models[i], r_alias_keeper_csqc);
 	}
 
 	// Server precache (#77 / svc_precache): refill cl.model_precache for a matching
@@ -2501,6 +2631,9 @@ void CSQC_Client_ModelDownloadFinished(const char *downloadname)
 		}
 		if (!strcmp(cl.model_name[i], raw)) {
 			cl.model_precache[i] = Mod_ForNameTolerant(cl.model_name[i], false);
+			if (cl.worldmodel) {
+				R_AliasModelListedLate(cl.model_precache[i]);
+			}
 		}
 	}
 }
@@ -2941,6 +3074,185 @@ void CSQC_Client_FlushDownloadQueue(void)
 	CSQC_Client_RequestDownload(name);
 }
 
+/*
+=================
+CSQCVM_InitEnts and the rest of the entity table of a client VM
+
+Entity value = number * edict_size. A freed entity's number is not used again for half
+a second, so that a reference the module still holds does not become another entity;
+one freed instantly, or before the clock reaches 2 (the churn of a starting map), is
+free at once. Only a full table falls back to the entities freed just now.
+=================
+*/
+#define CSQCVM_REUSE_DELAY 0.5
+#define CSQCVM_REUSE_EARLY 2
+
+static csqcvm_ents_t *CSQCVM_Ents(const pr1vm_t *vm)
+{
+	const csqc_strpool_t *pool = vm ? (const csqc_strpool_t *)vm->host_udata : NULL;
+
+	return pool ? pool->ents : NULL;
+}
+
+void CSQCVM_InitEntFields(pr1vm_t *vm, csqcvm_ents_t *ents)
+{
+	int i;
+
+	ents->numfields = vm->progs->numfielddefs;
+	ents->fields = (csqcvm_entfield_t *)Q_malloc((size_t)max(ents->numfields, 1) * sizeof(csqcvm_entfield_t));
+	for (i = 0; i < ents->numfields; i++) {
+		const char *name = CSQC_Client_GetString(vm, vm->fielddefs[i].s_name);
+
+		ents->fields[i].name = name ? name : "";
+		ents->fields[i].type = vm->fielddefs[i].type & ~DEF_SAVEGLOBAL;
+		ents->fields[i].ofs = vm->fielddefs[i].ofs;
+	}
+}
+
+// The interpreter reads vm->edicts and vm->game_edicts afresh for every statement.
+static void CSQCVM_BindEnts(pr1vm_t *vm, csqcvm_ents_t *ents, int room)
+{
+	int i;
+
+	for (i = 0; i < room; i++) {
+		ents->edicts[i].v = (entvars_t *)(ents->data + (size_t)i * vm->edict_size);
+	}
+	vm->edicts = ents->edicts;
+	vm->game_edicts = ents->data;
+	vm->num_edicts = room;
+	vm->max_edicts = room;
+}
+
+void CSQCVM_InitEnts(pr1vm_t *vm, csqcvm_ents_t *ents, int room, int limit, double (*clock)(void))
+{
+	ents->data = (byte *)Q_malloc((size_t)room * vm->edict_size);
+	ents->edicts = (edict_t *)Q_malloc((size_t)room * sizeof(edict_t));
+	ents->state = (csqcvm_entstate_t *)Q_malloc((size_t)room * sizeof(csqcvm_entstate_t));
+	ents->state[0].used = true;
+	ents->count = 1;
+	ents->limit = limit;
+	ents->clock = clock;
+	((csqc_strpool_t *)vm->host_udata)->ents = ents;
+	CSQCVM_BindEnts(vm, ents, room);
+}
+
+static void CSQCVM_GrowEnts(pr1vm_t *vm, csqcvm_ents_t *ents)
+{
+	size_t size = (size_t)vm->edict_size, old = vm->max_edicts, room = min(2 * vm->max_edicts, ents->limit);
+
+	ents->data = (byte *)Q_realloc(ents->data, room * size);
+	memset(ents->data + old * size, 0, (room - old) * size);
+	ents->edicts = (edict_t *)Q_realloc(ents->edicts, room * sizeof(edict_t));
+	memset(ents->edicts + old, 0, (room - old) * sizeof(edict_t));
+	ents->state = (csqcvm_entstate_t *)Q_realloc(ents->state, room * sizeof(csqcvm_entstate_t));
+	memset(ents->state + old, 0, (room - old) * sizeof(csqcvm_entstate_t));
+	CSQCVM_BindEnts(vm, ents, (int)room);
+}
+
+void CSQCVM_FreeEnts(csqcvm_ents_t *ents)
+{
+	Q_free(ents->data);
+	Q_free(ents->edicts);
+	Q_free(ents->state);
+	Q_free(ents->fields);
+	memset(ents, 0, sizeof(*ents));
+}
+
+static int CSQCVM_EntUse(pr1vm_t *vm, csqcvm_ents_t *ents, int e)
+{
+	memset(ents->data + (size_t)e * vm->edict_size, 0, vm->edict_size);
+	ents->state[e].used = true;
+	ents->count = max(ents->count, e + 1);
+	return e;
+}
+
+int CSQCVM_EntAlloc(pr1vm_t *vm)
+{
+	csqcvm_ents_t *ents = CSQCVM_Ents(vm);
+	double now;
+	int e;
+
+	if (!ents || !ents->data) {
+		return 0;
+	}
+	now = ents->clock();
+	for (e = 1; e < ents->count; e++) {
+		csqcvm_entstate_t *st = &ents->state[e];
+
+		if (!st->used && (st->freetime < CSQCVM_REUSE_EARLY || now - st->freetime > CSQCVM_REUSE_DELAY)) {
+			return CSQCVM_EntUse(vm, ents, e);
+		}
+	}
+	if (ents->count < ents->limit) {
+		if (ents->count == vm->max_edicts) {
+			CSQCVM_GrowEnts(vm, ents);
+		}
+		return CSQCVM_EntUse(vm, ents, ents->count);
+	}
+	for (e = 1; e < ents->count; e++) {
+		if (!ents->state[e].used) {
+			return CSQCVM_EntUse(vm, ents, e);
+		}
+	}
+	return 0;
+}
+
+qbool CSQCVM_EntFree(pr1vm_t *vm, int e, qbool instant)
+{
+	csqcvm_ents_t *ents = CSQCVM_Ents(vm);
+
+	if (e == 0 || !CSQCVM_EntUsed(vm, e)) {
+		return false;
+	}
+	ents->state[e].used = false;
+	ents->state[e].freetime = instant ? 0 : ents->clock();
+	return true;
+}
+
+qbool CSQCVM_EntUsed(pr1vm_t *vm, int e)
+{
+	const csqcvm_ents_t *ents = CSQCVM_Ents(vm);
+
+	return ents && e >= 0 && e < ents->count && ents->state[e].used;
+}
+
+int CSQCVM_EntLimit(pr1vm_t *vm)
+{
+	const csqcvm_ents_t *ents = CSQCVM_Ents(vm);
+
+	return ents ? ents->limit : 0;
+}
+
+const csqcvm_entfield_t *CSQCVM_EntFields(pr1vm_t *vm, int *count)
+{
+	const csqcvm_ents_t *ents = CSQCVM_Ents(vm);
+
+	*count = ents ? ents->numfields : 0;
+	return ents ? ents->fields : NULL;
+}
+
+int CSQCVM_EntNext(pr1vm_t *vm, int e)
+{
+	const csqcvm_ents_t *ents = CSQCVM_Ents(vm);
+
+	if (ents) {
+		for (e++; e < ents->count; e++) {
+			if (ents->state[e].used) {
+				return e;
+			}
+		}
+	}
+	return 0;
+}
+
+// Freed entities too: a stale reference may still read their fields.
+void CSQCVM_MarkEnts(pr1vm_t *vm, csqc_strpool_t *pool)
+{
+	if (pool->ents && pool->ents->data) {
+		CSQC_Client_MarkWords(pool, (const int *)pool->ents->data, (size_t)pool->ents->count * vm->edict_size / sizeof(int));
+	}
+}
+
 static void CSQC_Client_DropTrail(int slot)
 {
 	PScript_DelinkTrailstate(&s_trail[slot]);
@@ -2952,8 +3264,8 @@ static void CSQC_Client_DropTrail(int slot)
 =================
 CSQC_Client_FreeArena / AllocArena
 
-Client edict arena (PR1 entity value = slot*edict_size). Q_malloc (not hunk);
-freed in Disconnect and at the start of Load.
+Client edict arena (PR1 entity value = slot*edict_size); freed in Disconnect and at
+the start of Load.
 =================
 */
 static void CSQC_Client_FreeArena(void)
@@ -2963,44 +3275,23 @@ static void CSQC_Client_FreeArena(void)
 	for (i = 0; i < CSQC_MAX_EDICTS; i++) {
 		CSQC_Client_DropTrail(i);
 	}
-	if (s_csqc.edicts) {
-		Q_free(s_csqc.edicts);
-		s_csqc.edicts = NULL;
-	}
-	if (s_csqc.game_edicts) {
-		Q_free(s_csqc.game_edicts);
-		s_csqc.game_edicts = NULL;
-	}
+	CSQCVM_FreeEnts(&s_csqc.ents);
 }
 
 static void CSQC_Client_AllocArena(pr1vm_t *vm)
 {
-	int i;
-
 	CSQC_Client_FreeArena();
 	if (!vm || vm->edict_size <= 0) {
 		return;
 	}
 
-	memset(s_used, 0, sizeof(s_used));
 	memset(s_own, 0, sizeof(s_own));
 	memset(s_numslot, 0, sizeof(s_numslot));
 	memset(s_slotnum, 0, sizeof(s_slotnum));
-	memset(s_freetime, 0, sizeof(s_freetime));
 	memset(s_allocseq, 0, sizeof(s_allocseq));
 
-	s_csqc.game_edicts = (byte *)Q_malloc((size_t)CSQC_MAX_EDICTS * vm->edict_size);
-	s_csqc.edicts = (edict_t *)Q_malloc(sizeof(edict_t) * CSQC_MAX_EDICTS);
-	memset(s_csqc.game_edicts, 0, (size_t)CSQC_MAX_EDICTS * vm->edict_size);
-	memset(s_csqc.edicts, 0, sizeof(edict_t) * CSQC_MAX_EDICTS);
-	for (i = 0; i < CSQC_MAX_EDICTS; i++) {
-		s_csqc.edicts[i].v = (entvars_t *)(s_csqc.game_edicts + (size_t)i * vm->edict_size);
-	}
-
-	vm->edicts = s_csqc.edicts;
-	vm->game_edicts = s_csqc.game_edicts;
-	vm->num_edicts = CSQC_MAX_EDICTS;
-	vm->max_edicts = CSQC_MAX_EDICTS;
+	CSQCVM_InitEntFields(vm, &s_csqc.ents);
+	CSQCVM_InitEnts(vm, &s_csqc.ents, CSQC_MAX_EDICTS, CSQC_MAX_EDICTS, CSQC_Client_TimeNow);
 	vm->state = 0; // client instance; world writes are gated by world_writable
 	vm->fieldofs_patch = NULL; // csprogs uses raw field offsets.
 }
@@ -3018,10 +3309,11 @@ like one just keeps that string alive (negative floats decode to indices far pas
 the table). Slots that were ever allocated are scanned, freed ones included: a
 stale entity reference may still read their fields until the slot is reused.
 Runs only once the live count exceeds twice the survivors of the previous pass
-(at least CSQC_TEMP_GC_MIN), so the scan is rare.
+(at least CSQC_TEMP_GC_MIN), or their bytes twice the bytes of the survivors (at
+least CSQC_TEMP_GC_MINBYTES), so the scan is rare.
 =================
 */
-static void CSQC_Client_MarkWords(csqc_strpool_t *pool, const int *w, size_t n)
+void CSQC_Client_MarkWords(csqc_strpool_t *pool, const int *w, size_t n)
 {
 	size_t i;
 
@@ -3050,20 +3342,21 @@ static void CSQC_Client_SweepTemp(csqc_strpool_t *pool)
 		Q_free(pool->tmp[i]);
 		pool->tmpfree[pool->numtmpfree++] = i;
 		pool->numtmp--;
+		pool->tmpbytes -= pool->tmpsize[i];
 	}
 	pool->gc_threshold = 2 * pool->numtmp;
+	pool->gc_bytes = 2 * pool->tmpbytes;
 }
 
-static void CSQC_Client_StringGC(pr1vm_t *vm)
+void CSQC_Client_CollectTemp(pr1vm_t *vm, void (*markroots)(pr1vm_t *vm, csqc_strpool_t *pool))
 {
 	csqc_strpool_t *pool;
-	int i;
 
-	if (!vm || vm != &s_csqc.vm || vm->depth != 0) {
+	if (!vm || vm->depth != 0) {
 		return;
 	}
 	pool = (csqc_strpool_t *)vm->host_udata;
-	if (!pool || pool->numtmp <= max(CSQC_TEMP_GC_MIN, pool->gc_threshold)) {
+	if (!pool || (pool->numtmp <= max(CSQC_TEMP_GC_MIN, pool->gc_threshold) && pool->tmpbytes <= max(CSQC_TEMP_GC_MINBYTES, pool->gc_bytes))) {
 		return;
 	}
 
@@ -3071,18 +3364,19 @@ static void CSQC_Client_StringGC(pr1vm_t *vm)
 	if (vm->globals && vm->progs) {
 		CSQC_Client_MarkWords(pool, (const int *)vm->globals, (size_t)vm->progs->numglobals + 2);
 	}
-	if (s_csqc.game_edicts && vm->edict_size > 0) {
-		size_t words = (size_t)vm->edict_size / sizeof(int);
-
-		for (i = 0; i < CSQC_MAX_EDICTS; i++) {
-			if (i != 0 && !s_allocseq[i]) {
-				continue; // never allocated: still zero-filled
-			}
-			CSQC_Client_MarkWords(pool, (const int *)(s_csqc.game_edicts + (size_t)i * vm->edict_size), words);
-		}
+	if (markroots) {
+		markroots(vm, pool);
 	}
 
 	CSQC_Client_SweepTemp(pool);
+}
+
+static void CSQC_Client_StringGC(pr1vm_t *vm)
+{
+	if (vm != &s_csqc.vm) {
+		return;
+	}
+	CSQC_Client_CollectTemp(vm, CSQCVM_MarkEnts);
 }
 
 /*
@@ -3339,7 +3633,7 @@ static int CSQC_Client_RunEntSpawn(pr1vm_t *vm, unsigned int entnum)
 	}
 	selfval = *(int *)&vm->globals[s_csqc.global_self];
 	slot = CSQC_Client_EntNum(vm, selfval);
-	return (slot > 0 && slot < CSQC_MAX_EDICTS && s_used[slot]) ? slot : 0;
+	return CSQC_Client_EntUsed(slot) ? slot : 0;
 }
 
 static void CSQC_Client_ClearSlotBridges(int slot);
@@ -3374,7 +3668,7 @@ static void CSQC_Client_RemapAfterUpdate(pr1vm_t *vm, unsigned int entnum, int c
 	else if (slot == old) {
 		return;  // unchanged (possibly freed but still mapped)
 	}
-	if (slot < 0 || slot >= CSQC_MAX_EDICTS || !s_used[slot]) {
+	if (!CSQC_Client_EntUsed(slot)) {
 		slot = 0;
 	}
 	if (slot == old) {
@@ -3382,7 +3676,7 @@ static void CSQC_Client_RemapAfterUpdate(pr1vm_t *vm, unsigned int entnum, int c
 	}
 	if (old > 0 && old < CSQC_MAX_EDICTS && s_slotnum[old] == (int)entnum) {
 		s_slotnum[old] = 0;
-		if (s_used[old]) {
+		if (CSQC_Client_EntUsed(old)) {
 			s_own[old] = true;
 		}
 	}
@@ -3393,57 +3687,37 @@ static void CSQC_Client_RemapAfterUpdate(pr1vm_t *vm, unsigned int entnum, int c
 =================
 CSQC_Client_EntAlloc / EntFree (entity pool)
 
-Module entities (builtin spawn) take a free pool slot (first free from 1) and are
+Module entities (builtin spawn) take a free slot of the entity table and are
 marked s_own (their remove() also drops any number mapping). Network slots are
 allocated from the same pool (without s_own) and held by the number->slot map in
 ParseEntities. PR1 entity value = slot*edict_size.
 
-Reuse is delayed: a slot freed less than 0.5 s ago is skipped, except slots freed
-while the module time was < 2 s (map start churn) and instant frees (freetime 0);
-if nothing else is free, recently freed slots are used anyway. This keeps a stale
-entity reference held by the module from silently aliasing a brand new entity. A
-full pool aborts the module on the spawn path; the network path gets 0 and drops
+A full pool aborts the module on the spawn path; the network path gets 0 and drops
 the entity.
 =================
 */
 static int CSQC_Client_AllocSlot(pr1vm_t *vm)
 {
-	double now = CSQC_Client_TimeNow();
-	int i, pass;
+	int i = CSQCVM_EntAlloc(vm);
 
-	for (pass = 0; pass < 2; pass++) {
-		for (i = 1; i < CSQC_MAX_EDICTS; i++) {
-			if (s_used[i]) {
-				continue;
-			}
-			// first pass: honour the reuse delay; second pass: any free slot
-			if (!pass && !(s_freetime[i] < 2 || now - s_freetime[i] > 0.5)) {
-				continue;
-			}
-			// A freed network slot keeps its number mapping (see EntFree); drop it
-			// now so the old number gets a fresh entity (isnew = 1) on its next
-			// update instead of aliasing this one.
-			if (s_slotnum[i]) {
-				if (s_slotnum[i] > 0 && s_slotnum[i] < CSQC_MAX_NUM && s_numslot[s_slotnum[i]] == i) {
-					s_numslot[s_slotnum[i]] = 0;
-				}
-				s_slotnum[i] = 0;
-				CSQC_Client_ClearSlotBridges(i);
-			}
-			s_used[i] = true;
-			s_own[i] = false;
-			s_allocseq[i]++;
-			CSQC_Client_DropTrail(i);
-			// Zero the slot fields on (re)use, or the module sees remnants of a
-			// previous entity.
-			if (vm && vm->game_edicts && vm->edict_size > 0) {
-				memset((byte *)vm->game_edicts + (size_t)i * vm->edict_size, 0, vm->edict_size);
-			}
-			return i;
-		}
+	if (!i) {
+		Con_Printf("CSQC_Client_AllocSlot: pool full (%d)\n", CSQC_MAX_EDICTS - 1);
+		return 0;
 	}
-	Con_Printf("CSQC_Client_AllocSlot: pool full (%d)\n", CSQC_MAX_EDICTS - 1);
-	return 0;
+	// A freed network slot keeps its number mapping (see EntFree); drop it
+	// now so the old number gets a fresh entity (isnew = 1) on its next
+	// update instead of aliasing this one.
+	if (s_slotnum[i]) {
+		if (s_slotnum[i] > 0 && s_slotnum[i] < CSQC_MAX_NUM && s_numslot[s_slotnum[i]] == i) {
+			s_numslot[s_slotnum[i]] = 0;
+		}
+		s_slotnum[i] = 0;
+		CSQC_Client_ClearSlotBridges(i);
+	}
+	s_own[i] = false;
+	s_allocseq[i]++;
+	CSQC_Client_DropTrail(i);
+	return i;
 }
 
 int CSQC_Client_EntAlloc(struct pr1vm_s *v)
@@ -3469,7 +3743,7 @@ void CSQC_Client_EntFree(struct pr1vm_s *v, int entnum)
 	if (!vm || !vm->game_edicts) {
 		return;
 	}
-	if (entnum <= 0 || entnum >= CSQC_MAX_EDICTS || !s_used[entnum]) {
+	if (!CSQCVM_EntFree(vm, entnum, false)) {
 		return;
 	}
 	CSQC_Client_DropTrail(entnum);
@@ -3482,8 +3756,6 @@ void CSQC_Client_EntFree(struct pr1vm_s *v, int entnum)
 		// reused. Only the drawing/think/collision fields below are cleared.
 		int ofs[8], i;
 
-		s_used[entnum] = false;
-		s_freetime[entnum] = CSQC_Client_TimeNow(); // non-instant free
 		ofs[0] = CSQC_Client_FieldOfs(vm, CSQC_FLD_SOLID);
 		ofs[1] = s_csqc.f_movetype;
 		ofs[2] = s_csqc.f_modelindex;
@@ -3506,9 +3778,7 @@ void CSQC_Client_EntFree(struct pr1vm_s *v, int entnum)
 		s_numslot[s_slotnum[entnum]] = 0;
 	}
 	s_slotnum[entnum] = 0;
-	s_used[entnum] = false;
 	s_own[entnum] = false;
-	s_freetime[entnum] = CSQC_Client_TimeNow(); // non-instant free
 	s = (float *)((byte *)vm->game_edicts + (size_t)entnum * vm->edict_size);
 	memset(s, 0, vm->edict_size);
 	// Symmetric with NetFreeSlot: drop any player/delta bridge referencing the freed
@@ -3521,7 +3791,7 @@ qbool CSQC_Client_EntTrail(int slot, vec3_t start, vec3_t end, int type)
 {
 	float interval = min(pscript_frametime, 0.1);
 
-	if (slot <= 0 || slot >= CSQC_MAX_EDICTS || !s_used[slot]) {
+	if (!CSQC_Client_EntUsed(slot)) {
 		return PScript_ParticleTrail(start, end, type, interval, 0, NULL);
 	}
 	PScript_MatchTrailstate(&s_trail[slot], &s_trailtype[slot], type);
@@ -3530,7 +3800,7 @@ qbool CSQC_Client_EntTrail(int slot, vec3_t start, vec3_t end, int type)
 
 void CSQC_Client_MissileTrail(int slot, vec3_t start, vec3_t end, qbool grenade)
 {
-	csqc_missiletrail_t *mt = (slot > 0 && slot < CSQC_MAX_EDICTS && s_used[slot]) ? &s_missiletrail[slot] : NULL;
+	csqc_missiletrail_t *mt = CSQC_Client_EntUsed(slot) ? &s_missiletrail[slot] : NULL;
 	qbool carry = mt && mt->set && VectorCompare(mt->end, start);
 	centity_t cent;
 	int i;
@@ -3566,10 +3836,8 @@ int CSQC_Client_NetAllocSlot(struct pr1vm_s *v)
 
 void CSQC_Client_NetFreeSlot(int slot, int number)
 {
-	if (slot > 0 && slot < CSQC_MAX_EDICTS && s_used[slot]) {
-		s_used[slot] = false;
+	if (CSQCVM_EntFree(&s_csqc.vm, slot, false)) {
 		s_own[slot] = false;
-		s_freetime[slot] = CSQC_Client_TimeNow(); // non-instant free
 	}
 	if (slot > 0 && slot < CSQC_MAX_EDICTS) {
 		s_slotnum[slot] = 0; // reverse map does not outlive the free
@@ -3612,7 +3880,7 @@ static void CSQC_Client_NetRemove(pr1vm_t *vm, int slot, int number, qbool callb
 	if (callback && s_csqc.func_entremove > 0) {
 		// A slot the module already freed with remove() (mapped but free, see
 		// EntFree) still gets the callback; its remove() is then a no-op.
-		if (s_used[slot]) {
+		if (CSQC_Client_EntUsed(slot)) {
 			s_own[slot] = true;
 		}
 		CSQC_Client_SetContextSlot(vm, (unsigned)slot, (unsigned)number);
@@ -3624,7 +3892,7 @@ static void CSQC_Client_NetRemove(pr1vm_t *vm, int slot, int number, qbool callb
 
 qbool CSQC_Client_EntUsed(int entnum)
 {
-	return (entnum > 0 && entnum < CSQC_MAX_EDICTS) ? s_used[entnum] : false;
+	return entnum > 0 && CSQCVM_EntUsed(&s_csqc.vm, entnum);
 }
 
 /*
@@ -3640,13 +3908,13 @@ void CSQC_Client_LinkBounds(pr1vm_t *vm, int e)
 	model_t *mod = NULL;
 	int ofs, i;
 
-	if (!vm || !s_csqc.game_edicts || !CSQC_Client_EntUsed(e) || e >= vm->num_edicts) {
+	if (!vm || !s_csqc.ents.data || !CSQC_Client_EntUsed(e) || e >= vm->num_edicts) {
 		return;
 	}
 	if (s_fieldcache[CSQC_FLD_ABSMIN] < 0 || s_fieldcache[CSQC_FLD_ABSMAX] < 0 || s_fieldcache[CSQC_FLD_ORIGIN] < 0 || s_fieldcache[CSQC_FLD_MINS] < 0 || s_fieldcache[CSQC_FLD_MAXS] < 0) {
 		return;
 	}
-	base = (float *)(s_csqc.game_edicts + (size_t)e * vm->edict_size);
+	base = (float *)(s_csqc.ents.data + (size_t)e * vm->edict_size);
 	amin = base + s_fieldcache[CSQC_FLD_ABSMIN];
 	amax = base + s_fieldcache[CSQC_FLD_ABSMAX];
 	org = base + s_fieldcache[CSQC_FLD_ORIGIN];
@@ -3706,17 +3974,6 @@ int CSQC_Client_EntSpawnBase(void)
 	return 1; // first usable pool slot (0 = world)
 }
 
-int CSQC_Client_EntUsedCount(void)
-{
-	int i, n = 0;
-	for (i = 1; i < CSQC_MAX_EDICTS; i++) {
-		if (s_used[i]) {
-			n++;
-		}
-	}
-	return n;
-}
-
 /*
 =================
 CSQC_Client_EntNum
@@ -3725,13 +3982,14 @@ Convert a raw PR1 entity value (slot*edict_size) into a pool slot. The client
 VM executes untrusted csprogs and a builtin entity argument is not dereferenced
 by the VM (unlike an opcode pointer), so an out-of-range value is clamped to
 world (0) instead of faulting. Same bound as the opcode predicate
-PR1VM_ClientBadEdict; on the client instance
-num_edicts == max_edicts == CSQC_MAX_EDICTS (see CSQC_Client_AllocArena).
+PR1VM_ClientBadEdict; on a client instance
+num_edicts == max_edicts (see CSQCVM_InitEnts).
 =================
 */
 int CSQC_Client_EntNum(struct pr1vm_s *v, int raw)
 {
 	pr1vm_t *vm = (pr1vm_t *)v;
+	const csqc_strpool_t *pool;
 	int idx;
 
 	if (!vm || vm->edict_size <= 0) {
@@ -3739,7 +3997,8 @@ int CSQC_Client_EntNum(struct pr1vm_s *v, int raw)
 	}
 	idx = raw / vm->edict_size;
 	if (raw < 0 || idx >= vm->max_edicts) {
-		Con_DPrintf("CSQC: bad entity value %d\n", raw);
+		pool = (const csqc_strpool_t *)vm->host_udata;
+		Con_DPrintf("%s: bad entity value %d\n", pool && pool->rules ? pool->rules->label : "CSQC", raw);
 		return 0; // world
 	}
 	return idx;
@@ -3763,10 +4022,13 @@ int CSQC_Client_MapNumber(int number, int slot)
 
 /*
 =================
-#371 deltalisten: engine bridge player_state -> arena edict. The bridge gives
-the module the authoritative (no-lerp) player state: `self`/`.entnum` = pnum+1, fields
-origin/velocity/angles (+modelindex/skin). The module callback is invoked as
-CSQC_Ent_Update (PARM0 = isnew) once per new acked frame (cl.parsecount).
+#371 deltalisten: engine bridge player_state -> arena edict. The bridge
+gives the module the player state of the newest frame (cl.parsecount), which in an
+MVD the engine has interpolated: `self`/`.entnum` = pnum+1; origin, velocity, angles,
+modelindex, skin, frame with its blend fields (frame2, lerpfrac, frame1time,
+frame2time), effects, colormap, scale, alpha, and drawmask when new. The module
+callback is invoked as CSQC_Ent_Update (PARM0 = isnew). Runs in the engine's link,
+also in QW demos. With replacement deltas the entity bridge hands out players instead.
 =================
 */
 static int s_delta_func[MAX_MODELS];
@@ -3783,6 +4045,13 @@ static byte s_delta_ent_owned[CSQC_MAX_NUM];
 // Whether at least one deltalisten is registered (func>0). If not, the Delta* paths
 // do not memset the 4096 arrays and do not scan packet entities each frame.
 static qbool s_delta_any;
+// Frame times of a bridged slot, which the centity does not hold: the frame last seen,
+// the cl.time it was first seen and the start of the frame before it.
+typedef struct {
+	int frame;
+	double start, oldstart;
+} csqc_deltaframe_t;
+static csqc_deltaframe_t s_delta_frame[CSQC_MAX_EDICTS];
 
 static void CSQC_Client_DeltaReset(void)
 {
@@ -3816,14 +4085,42 @@ static void CSQC_Client_ClearSlotBridges(int slot)
 	}
 }
 
+// After a module error the bridges stop and their flags go stale; the engine draws again.
 qbool CSQC_Client_DeltaPlayerOwned(int pnum)
 {
-	return pnum >= 0 && pnum < MAX_CLIENTS && s_delta_player_owned[pnum];
+	// With replacement deltas a player is taken over through the entity bridge.
+	return s_csqc.loaded && !s_csqc.errored && pnum >= 0 && pnum < MAX_CLIENTS &&
+		(s_delta_player_owned[pnum] || (CL_RD_Valid() && s_delta_ent_owned[pnum + 1]));
 }
 
 qbool CSQC_Client_DeltaEntityOwned(int number)
 {
-	return number > 0 && number < CSQC_MAX_NUM && s_delta_ent_owned[number];
+	return s_csqc.loaded && !s_csqc.errored && number > 0 && number < CSQC_MAX_NUM && s_delta_ent_owned[number];
+}
+
+qbool CSQC_Client_DeltaEntitySlot(int slot)
+{
+	int num;
+
+	if (slot <= 0 || slot >= CSQC_MAX_EDICTS) {
+		return false;
+	}
+	num = s_slotnum[slot];
+	return num > 0 && num < CSQC_MAX_NUM && s_delta_slot[num] == slot;
+}
+
+qbool CSQC_Client_DeltaSlot(int slot)
+{
+	int num;
+
+	if (CSQC_Client_DeltaEntitySlot(slot)) {
+		return true;
+	}
+	if (slot <= 0 || slot >= CSQC_MAX_EDICTS) {
+		return false;
+	}
+	num = s_slotnum[slot];
+	return num > 0 && num <= MAX_CLIENTS && s_player_slot[num - 1] == slot;
 }
 
 void CSQC_Client_DeltaListen(const char *model, int func, int flags)
@@ -3857,6 +4154,87 @@ void CSQC_Client_DeltaListen(const char *model, int func, int flags)
 	}
 }
 
+// Writes .frame2/.lerpfrac from the link's frame blend of cent (the old frame fades out
+// over 0.1 s), and .frame1time/.frame2time from that blend and the slot's history.
+static void CSQC_Client_DeltaFrameBlend(int slot, float *base, const centity_t *cent, int frame, qbool isnew)
+{
+	csqc_deltaframe_t *h = &s_delta_frame[slot];
+	double now = cl.time;
+	qbool blend = cent->frametime >= 0 && cent->frametime <= now;
+	int frame2 = blend ? cent->oldframe : frame;
+	float time1, time2;
+	int ofs;
+
+	// A new slot, or cl.time ran back (a demo rewind): both times start now.
+	if (isnew || now < h->start) {
+		h->frame = frame;
+		h->start = h->oldstart = now;
+	}
+	else if (frame != h->frame) {
+		h->frame = frame;
+		h->oldstart = h->start;
+		h->start = now;
+	}
+	if (blend) {
+		time1 = (float)(now - cent->frametime);
+		time2 = (float)max(now - h->oldstart, (double)time1);
+	}
+	else {
+		time1 = time2 = (float)(now - h->start);
+	}
+	if ((ofs = s_fieldcache[CSQC_FLD_FRAME2]) >= 0) {
+		base[ofs] = (float)frame2;
+	}
+	if ((ofs = s_fieldcache[CSQC_FLD_LERPFRAC]) >= 0) {
+		base[ofs] = (blend && frame2 != frame) ? bound(0.0f, 1.0f - time1 * 10.0f, 1.0f) : 0.0f;
+	}
+	if (s_csqc.f_frame1time >= 0) {
+		base[s_csqc.f_frame1time] = time1;
+	}
+	if (s_csqc.f_frame2time >= 0) {
+		base[s_csqc.f_frame2time] = time2;
+	}
+}
+
+// Writes .solid, and .mins/.maxs when there is a box: from the replacement-delta solid
+// size, else SOLID_BSP with the model's bounds for an inline map model.
+static void CSQC_Client_DeltaSolid(float *base, const entity_state_t *es, const rd_client_entity_t *rd, const model_t *model)
+{
+	int solid = CSQC_SOLID_NOT;
+	qbool box = false;
+	vec3_t mins, maxs;
+	int ofs;
+
+	if (rd) {
+		if (rd->state.solidsize == ES_SOLID_BSP) {
+			solid = CSQC_SOLID_BSP;
+		}
+		else if (rd->state.solidsize) {
+			solid = CSQC_SOLID_BBOX;
+			CL_RD_DecodeSolidSize(rd->state.solidsize, mins, maxs);
+			box = true;
+		}
+	}
+	else if (es->modelindex > 0 && cl.clipmodels[es->modelindex]) {
+		solid = CSQC_SOLID_BSP;
+	}
+	if (solid == CSQC_SOLID_BSP && model) {
+		VectorCopy(model->mins, mins);
+		VectorCopy(model->maxs, maxs);
+		box = true;
+	}
+
+	if ((ofs = s_fieldcache[CSQC_FLD_SOLID]) >= 0) {
+		base[ofs] = (float)solid;
+	}
+	if (box && s_csqc.f_mins >= 0) {
+		VectorCopy(mins, base + s_csqc.f_mins);
+	}
+	if (box && s_csqc.f_maxs >= 0) {
+		VectorCopy(maxs, base + s_csqc.f_maxs);
+	}
+}
+
 static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 {
 	int pnum;
@@ -3867,9 +4245,6 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 	if (!s_delta_any) {
 		return;
 	}
-	if (cls.demoplayback || cls.mvdplayback) {
-		return;  // live game only
-	}
 	memset(s_delta_player_owned, 0, sizeof(s_delta_player_owned));
 	for (pnum = 0; pnum < MAX_CLIENTS; pnum++) {
 		player_state_t *st = &cl.frames[cl.parsecount & UPDATE_MASK].playerstate[pnum];
@@ -3877,7 +4252,10 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 		int slot = s_player_slot[pnum];
 		int func = 0, isnew = 0;
 
-		if (st->messagenum == cl.parsecount && st->modelindex > 0 && st->modelindex < MAX_MODELS) {
+		// In an MVD cl.playernum is the viewer's camera slot, not a recorded player.
+		// With replacement deltas the entity bridge hands out players.
+		if (!CL_RD_Valid() && st->messagenum == cl.parsecount && st->modelindex > 0 && st->modelindex < MAX_MODELS &&
+				!(cls.mvdplayback && pnum == cl.playernum)) {
 			func = s_delta_func[st->modelindex];
 		}
 
@@ -3911,6 +4289,8 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 		// player_state fields (no-lerp: raw values).
 		{
 			float *base = (float *)((byte *)vm->game_edicts + (size_t)slot * vm->edict_size);
+			int ofs;
+
 			if (s_csqc.f_origin >= 0) {
 				VectorCopy(st->origin, base + s_csqc.f_origin);
 			}
@@ -3918,8 +4298,8 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 				VectorCopy(st->velocity, base + s_csqc.f_velocity);
 			}
 			if (s_csqc.f_angles >= 0) {
-				// The server sends viewangles only in demos; for the local player use
-				// fresh cl.viewangles (updated from usercmd).
+				// A client is not sent its own angles but has them in cl.viewangles,
+				// in a QWD from the demo.
 				const float *ang = (pnum == cl.playernum) ? cl.viewangles : st->viewangles;
 				VectorCopy(ang, base + s_csqc.f_angles);
 				// .angles carries model-space pitch: -pitch/3 (QW player models).
@@ -3935,13 +4315,30 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 			if (s_csqc.f_frame >= 0) {
 				base[s_csqc.f_frame] = (float)st->frame;
 			}
+			CSQC_Client_DeltaFrameBlend(slot, base, &cl_entities[num], st->frame, isnew);
 			if (s_csqc.f_effects >= 0) {
 				base[s_csqc.f_effects] = (float)st->effects;
 			}
 			if (s_csqc.f_colormap >= 0) {
 				base[s_csqc.f_colormap] = (float)(pnum + 1); // player index
 			}
-			if (s_csqc.f_drawmask >= 0) {
+			if ((ofs = s_fieldcache[CSQC_FLD_SCALE]) >= 0) {
+				float scale = 0;
+#ifdef FTE_PEXT_SCALE
+				// 1/16 units with replacement deltas, else 1/50; 0 is unscaled.
+				scale = st->scale / ((cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) ? 16.0f : 50.0f);
+#endif
+				base[ofs] = scale ? scale : 1;
+			}
+			if ((ofs = s_fieldcache[CSQC_FLD_ALPHA]) >= 0) {
+#ifdef FTE_PEXT_TRANS
+				// 0 and 255 are opaque, written as 0.
+				base[ofs] = st->alpha == 255 ? 0 : st->alpha / 254.0f;
+#else
+				base[ofs] = 0;
+#endif
+			}
+			if (isnew && s_csqc.f_drawmask >= 0) {
 				base[s_csqc.f_drawmask] = 1; // MASK_DELTA
 			}
 		}
@@ -3952,6 +4349,8 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 			float pret = 0;
 			if (CSQC_Client_ExecRet(func, &pret) && pret != 0) {
 				s_delta_player_owned[pnum] = 1;
+				// The link skips this player; name tags and chat icons read the lerp origin.
+				VectorCopy(st->origin, cl_entities[num].lerp_origin);
 			}
 		}
 		if (s_csqc.errored) {
@@ -3960,13 +4359,32 @@ static void CSQC_Client_DeltaPlayers(pr1vm_t *vm)
 	}
 }
 
+// #371 deltalisten flags read by the entity bridge.
+#define CSQC_RSES_NOLERP	1
+#define CSQC_RSES_NOROTATE	2
+#define CSQC_RSES_NOTRAILS	4
+
+static void CSQC_Client_EntityLerp(const centity_t *cent, vec3_t org, vec3_t ang);
+
 /*
 =================
-#371 delta-entity bridge: packet entities of the frame (entity_state_t) with a
-model-registered callback are handed to the module as
-CSQC_Ent_Update (self/.entnum, PARM0 = isnew). Ones missing from the frame go through
-the remove path. RSES_NOLERP/NOROTATE: raw state (no interpolation); NOTRAILS/NOLIGHTS
-are invalid (ezq CSQC has no trails/dynamic light).
+#371 delta-entity bridge: packet entities of the frame (entity_state_t, projected
+from the replacement-delta slots on that protocol) with a model-registered callback
+are handed to the module as CSQC_Ent_Update (self/.entnum, PARM0 = isnew); a "*"
+listener also gets model index 0. Ones missing from the frame go through the remove
+path. Runs in the engine's link, also in QW demos. Fields: origin, angles, modelindex,
+frame with its blend fields, skin, effects, colormap, scale, alpha, solid/mins/maxs
+(then absmin/absmax), drawmask when new, and velocity and movetype for a player or
+a replacement-delta state with prediction info. Solid comes from the replacement-delta
+solid size; on the plain protocol an inline map model is SOLID_BSP with the model's
+bounds and anything else SOLID_NOT. Replacement-delta players come through here too,
+except an MVD's camera slot.
+Flags: .origin/.angles are the engine's interpolated values (for a player the origin
+the engine draws it at and the view angles with model-space pitch), the newest state's
+with RSES_NOLERP. A rotating model's yaw turns 100 degrees a second unless RSES_NOROTATE. An
+entity the callback takes over (returns non-zero) keeps the model's trail, without
+lights, unless RSES_NOTRAILS; a player gets none. RSES_NOLIGHTS has no effect: a
+taken-over entity gets no engine lights anyway.
 =================
 */
 static void CSQC_Client_DeltaEntities(pr1vm_t *vm)
@@ -3980,27 +4398,40 @@ static void CSQC_Client_DeltaEntities(pr1vm_t *vm)
 	if (!s_delta_any) {
 		return;
 	}
-	if (cls.demoplayback || cls.mvdplayback) {
-		return;
-	}
-	if (!cl.validsequence) {
-		return;
-	}
 
 	memset(s_delta_seen, 0, sizeof(s_delta_seen));
 	memset(s_delta_ent_owned, 0, sizeof(s_delta_ent_owned));
 	pack = &cl.frames[cl.validsequence & UPDATE_MASK].packet_entities;
 
-	for (i = 0; i < pack->num_entities; i++) {
-		entity_state_t *es = &pack->entities[i];
-		int slot, func, isnew = 0;
+	for (i = 0; i < (CL_RD_Valid() ? CL_RD_SlotLimit() : pack->num_entities); i++) {
+		entity_state_t projected, *es;
+		const rd_client_entity_t *rd = NULL;
+		int slot, func, flags, ofs, isnew = 0;
+		qbool is_player;
 		float *base;
+		model_t *model;
+		vec3_t org, ang;
+
+		if (CL_RD_Valid()) {
+			rd = CL_RD_Entity(i, false);
+			// In an MVD cl.playernum is the viewer's camera slot, not a recorded player.
+			if (!rd || (cls.mvdplayback && i == cl.playernum + 1)) {
+				continue;
+			}
+			CL_RD_ToLegacy(&rd->state, &projected);
+			es = &projected;
+		}
+		else {
+			es = &pack->entities[i];
+		}
 
 		num = es->number;
 		if (num <= 0 || num >= CSQC_MAX_NUM) {
 			continue;
 		}
-		if (es->modelindex <= 0 || es->modelindex >= MAX_MODELS) {
+		is_player = rd && num <= MAX_CLIENTS;
+		// Model index 0 reaches only a "*" listener.
+		if (es->modelindex < 0 || es->modelindex >= MAX_MODELS) {
 			continue;
 		}
 		func = s_delta_func[es->modelindex];
@@ -4024,13 +4455,36 @@ static void CSQC_Client_DeltaEntities(pr1vm_t *vm)
 			isnew = 1;
 		}
 
+		flags = s_delta_flags[es->modelindex];
+		if (flags & CSQC_RSES_NOLERP) {
+			VectorCopy(es->origin, org);
+			VectorCopy(es->angles, ang);
+		}
+		else {
+			CSQC_Client_EntityLerp(&cl_entities[num], org, ang);
+			// A player's lerp holds its view angles, the local player's are the client's own;
+			// both get the model-space pitch the player is drawn with.
+			if (is_player) {
+				if (num - 1 == cl.playernum) {
+					VectorCopy(cl.viewangles, ang);
+				}
+				ang[0] = -ang[0] / 3;
+				// Where the engine draws the player; also keeps the glide going for a taken-over one.
+				CL_PlayerDrawOrigin(num - 1, org);
+			}
+		}
+		model = cl.model_precache[es->modelindex];
+		if (model && (model->flags & EF_ROTATE) && !(flags & CSQC_RSES_NOROTATE)) {
+			VectorSet(ang, 0, anglemod(100 * cl.time), 0);
+		}
+
 		CSQC_Client_SetContextSlot(vm, (unsigned)slot, (unsigned)num);
 		base = (float *)((byte *)vm->game_edicts + (size_t)slot * vm->edict_size);
 		if (s_csqc.f_origin >= 0) {
-			VectorCopy(es->origin, base + s_csqc.f_origin);
+			VectorCopy(org, base + s_csqc.f_origin);
 		}
 		if (s_csqc.f_angles >= 0) {
-			VectorCopy(es->angles, base + s_csqc.f_angles);
+			VectorCopy(ang, base + s_csqc.f_angles);
 		}
 		if (s_csqc.f_modelindex >= 0) {
 			base[s_csqc.f_modelindex] = (float)es->modelindex;
@@ -4038,15 +4492,50 @@ static void CSQC_Client_DeltaEntities(pr1vm_t *vm)
 		if (s_csqc.f_frame >= 0) {
 			base[s_csqc.f_frame] = (float)es->frame;
 		}
+		CSQC_Client_DeltaFrameBlend(slot, base, &cl_entities[num], es->frame, isnew);
 		if (s_csqc.f_skin >= 0) {
 			base[s_csqc.f_skin] = (float)es->skinnum;
 		}
 		if (s_csqc.f_effects >= 0) {
 			base[s_csqc.f_effects] = (float)es->effects;
 		}
-		if (s_csqc.f_drawmask >= 0) {
+		if (s_csqc.f_colormap >= 0) {
+			base[s_csqc.f_colormap] = (float)es->colormap;
+		}
+		if ((ofs = s_fieldcache[CSQC_FLD_SCALE]) >= 0) {
+			// 1/16 units; 0 is unscaled.
+			float scale = 0;
+			if (rd) {
+				scale = rd->state.scale / 16.0f;
+			}
+#ifdef FTE_PEXT_SCALE
+			else {
+				scale = es->scale / 16.0f;
+			}
+#endif
+			base[ofs] = scale ? scale : 1;
+		}
+		if ((ofs = s_fieldcache[CSQC_FLD_ALPHA]) >= 0) {
+#ifdef FTE_PEXT_TRANS
+			// 0 and 255 are opaque, written as 0.
+			base[ofs] = es->trans == 255 ? 0 : es->trans / 254.0f;
+#else
+			base[ofs] = 0;
+#endif
+		}
+		CSQC_Client_DeltaSolid(base, es, rd, model);
+		// Known for a replacement-delta player, else only with prediction info (non-zero pmovetype).
+		if ((is_player || (rd && rd->state.pmovetype)) && s_csqc.f_velocity >= 0) {
+			VectorScale(rd->state.velocity, 1.0f / 8.0f, base + s_csqc.f_velocity);
+		}
+		// Includes a player's jump-held (64) and onground (128) bits.
+		if ((is_player || (rd && rd->state.pmovetype)) && s_csqc.f_movetype >= 0) {
+			base[s_csqc.f_movetype] = (float)rd->state.pmovetype;
+		}
+		if (isnew && s_csqc.f_drawmask >= 0) {
 			base[s_csqc.f_drawmask] = 1; // MASK_DELTA
 		}
+		CSQC_Client_LinkBounds(vm, slot);
 
 		vm->globals[OFS_PARM0] = isnew;
 		{
@@ -4054,6 +4543,7 @@ static void CSQC_Client_DeltaEntities(pr1vm_t *vm)
 			float pret = 0;
 			if (CSQC_Client_ExecRet(func, &pret) && pret != 0) {
 				s_delta_ent_owned[num] = 1;
+				CL_UpdateUnlinkedEntity(es, org, ang, !is_player && !(flags & CSQC_RSES_NOTRAILS));
 			}
 		}
 		if (s_csqc.errored) {
@@ -4069,6 +4559,32 @@ static void CSQC_Client_DeltaEntities(pr1vm_t *vm)
 			s_delta_slot[num] = 0;
 			CSQC_Client_NetRemove(vm, slot, num, true);
 		}
+	}
+}
+
+void CSQC_Client_DeltaLink(void)
+{
+	pr1vm_t *vm = &s_csqc.vm;
+	int oldself = 0;
+
+	if (!s_csqc.loaded || !s_csqc.inited || s_csqc.errored) {
+		return;
+	}
+	// A module with CSQC_UpdateView gets the callbacks only from its #301 addentities.
+	if (s_csqc.func_update > 0 && !s_csqc.inupdateview) {
+		return;
+	}
+
+	// The link can run inside CSQC_UpdateView, whose self the callbacks must not change.
+	if (s_csqc.global_self >= 0) {
+		oldself = *(int *)&vm->globals[s_csqc.global_self];
+	}
+	CSQC_Client_DeltaPlayers(vm);
+	if (!s_csqc.errored) {
+		CSQC_Client_DeltaEntities(vm);
+	}
+	if (s_csqc.global_self >= 0) {
+		*(int *)&vm->globals[s_csqc.global_self] = oldself;
 	}
 }
 
@@ -4101,37 +4617,13 @@ view/listener/view_angles + project/unproject.
   S_Update while the module is active (otherwise as usual).
 - `#303 setproperty` (VF_* subset) - the module's view-origin/angles/vrect/fov;
   applied to r_refdef after V_CalcRefdef (cl_view.c) when CSQC is active.
+  VF_CL_VIEWANGLES instead writes cl.viewangles at once, for the next moves.
   Update timing differs by mode: takeover modules run CSQC_UpdateView before 3D
   rendering, non-takeover modules in the HUD phase (one frame after the scene).
 - `#310/#311 project/unproject` - screen<->world via the engine matrices
   (R_GetModelviewMatrix/R_GetProjectionMatrix/R_GetViewport).
 =================
 */
-#define CSQC_VFP_MIN		1
-#define CSQC_VFP_MIN_X		2
-#define CSQC_VFP_MIN_Y		3
-#define CSQC_VFP_SIZE		4
-#define CSQC_VFP_SIZE_X		5
-#define CSQC_VFP_SIZE_Y		6
-#define CSQC_VFP_VIEWPORT	7
-#define CSQC_VFP_FOV		8
-#define CSQC_VFP_FOVX		9
-#define CSQC_VFP_FOVY		10
-#define CSQC_VFP_ORIGIN		11
-#define CSQC_VFP_ORIGIN_X	12
-#define CSQC_VFP_ORIGIN_Y	13
-#define CSQC_VFP_ORIGIN_Z	14
-#define CSQC_VFP_ANGLES		15
-#define CSQC_VFP_ANGLES_X	16
-#define CSQC_VFP_ANGLES_Y	17
-#define CSQC_VFP_ANGLES_Z	18
-// set flags (standard VF_* numbers). VF_PERSPECTIVE is recognized (return 1) but
-// not implemented - the ezq renderer has no orthographic view.
-#define CSQC_VFP_DRAWWORLD	19
-#define CSQC_VFP_DRAWENGINESBAR	20
-#define CSQC_VFP_DRAWCROSSHAIR	21
-#define CSQC_VFP_PERSPECTIVE	200
-
 static qbool s_listener_on;
 static vec3_t s_listener_org, s_listener_fwd, s_listener_rht, s_listener_up;
 
@@ -4228,43 +4720,64 @@ qbool CSQC_Client_SetViewProperty(int prop, int argc, const float *args)
 {
 	qbool handled = true;
 	switch (prop) {
-		case CSQC_VFP_ORIGIN:
+		case VF_ORIGIN:
 			if (argc >= 3) {
 				VectorCopy(args, s_vp_origin);
 				s_vp_origin_set = true;
 			}
 			break;
-		case CSQC_VFP_ORIGIN_X:
+		case VF_ORIGIN_X:
 			s_vp_origin[0] = args[0];
 			s_vp_origin_set = true;
 			break;
-		case CSQC_VFP_ORIGIN_Y:
+		case VF_ORIGIN_Y:
 			s_vp_origin[1] = args[0];
 			s_vp_origin_set = true;
 			break;
-		case CSQC_VFP_ORIGIN_Z:
+		case VF_ORIGIN_Z:
 			s_vp_origin[2] = args[0];
 			s_vp_origin_set = true;
 			break;
-		case CSQC_VFP_ANGLES:
+		case VF_ANGLES:
 			if (argc >= 3) {
 				VectorCopy(args, s_vp_angles);
 				s_vp_angles_set = true;
 			}
 			break;
-		case CSQC_VFP_ANGLES_X:
+		case VF_ANGLES_X:
 			s_vp_angles[0] = args[0];
 			s_vp_angles_set = true;
 			break;
-		case CSQC_VFP_ANGLES_Y:
+		case VF_ANGLES_Y:
 			s_vp_angles[1] = args[0];
 			s_vp_angles_set = true;
 			break;
-		case CSQC_VFP_ANGLES_Z:
+		case VF_ANGLES_Z:
 			s_vp_angles[2] = args[0];
 			s_vp_angles_set = true;
 			break;
-		case CSQC_VFP_VIEWPORT:
+		case VF_CL_VIEWANGLES:
+			// The player's own view angles, which the next move commands carry.
+			if (argc >= 3) {
+				VectorCopy(args, cl.viewangles);
+			}
+			break;
+		case VF_CL_VIEWANGLES_X:
+			if (argc >= 1) {
+				cl.viewangles[0] = args[0];
+			}
+			break;
+		case VF_CL_VIEWANGLES_Y:
+			if (argc >= 1) {
+				cl.viewangles[1] = args[0];
+			}
+			break;
+		case VF_CL_VIEWANGLES_Z:
+			if (argc >= 1) {
+				cl.viewangles[2] = args[0];
+			}
+			break;
+		case VF_VIEWPORT:
 			// position vector (PARM1) + size vector (PARM2), i.e. 6 words.
 			if (argc >= 6) {
 				s_vp_x = Q_ftoi(args[0]);
@@ -4274,67 +4787,67 @@ qbool CSQC_Client_SetViewProperty(int prop, int argc, const float *args)
 				s_vp_vrect_set = true;
 			}
 			break;
-		case CSQC_VFP_MIN:
+		case VF_MIN:
 			if (argc >= 2) {
 				s_vp_x = Q_ftoi(args[0]);
 				s_vp_y = Q_ftoi(args[1]);
 				s_vp_vrect_set = true;
 			}
 			break;
-		case CSQC_VFP_MIN_X:
+		case VF_MIN_X:
 			s_vp_x = Q_ftoi(args[0]);
 			s_vp_vrect_set = true;
 			break;
-		case CSQC_VFP_MIN_Y:
+		case VF_MIN_Y:
 			s_vp_y = Q_ftoi(args[0]);
 			s_vp_vrect_set = true;
 			break;
-		case CSQC_VFP_SIZE:
+		case VF_SIZE:
 			if (argc >= 2) {
 				s_vp_w = Q_ftoi(args[0]);
 				s_vp_h = Q_ftoi(args[1]);
 				s_vp_vrect_set = true;
 			}
 			break;
-		case CSQC_VFP_SIZE_X:
+		case VF_SIZE_X:
 			s_vp_w = Q_ftoi(args[0]);
 			s_vp_vrect_set = true;
 			break;
-		case CSQC_VFP_SIZE_Y:
+		case VF_SIZE_Y:
 			s_vp_h = Q_ftoi(args[0]);
 			s_vp_vrect_set = true;
 			break;
-		case CSQC_VFP_FOV:
+		case VF_FOV:
 			if (argc >= 2) {
 				s_vp_fovx = args[0];
 				s_vp_fovy = args[1];
 				s_vp_fovx_set = s_vp_fovy_set = true;
 			}
 			break;
-		case CSQC_VFP_FOVX:
+		case VF_FOV_X:
 			s_vp_fovx = args[0];
 			s_vp_fovx_set = true;
 			break;
-		case CSQC_VFP_FOVY:
+		case VF_FOV_Y:
 			s_vp_fovy = args[0];
 			s_vp_fovy_set = true;
 			break;
-		case CSQC_VFP_DRAWWORLD:
+		case VF_DRAWWORLD:
 			// recognized (return 1); the world under takeover is always drawn by
 			// R_RenderView - there is no RDF_NOWORLDMODEL analog.
 			break;
-		case CSQC_VFP_DRAWENGINESBAR:
+		case VF_DRAWENGINESBAR:
 			if (argc >= 1) {
 				s_vp_drawsbar = (args[0] != 0);
 			}
 			break;
-		case CSQC_VFP_DRAWCROSSHAIR:
+		case VF_DRAWCROSSHAIR:
 			if (argc >= 1) {
 				s_vp_drawcrosshair = (args[0] != 0);
 			}
 			break;
-		case CSQC_VFP_PERSPECTIVE:
-			// recognized (return 1); not implemented (see CSQC_VFP_PERSPECTIVE).
+		case VF_PERSPECTIVE:
+			// recognized (return 1); not implemented: the game view is never orthographic.
 			break;
 		default:
 			handled = false; // unsupported property: return 0
@@ -4892,13 +5405,13 @@ file size and the operand/field ranges the interpreter indexes
 PR1VM_LoadData byte-swaps and walks the lumps.
 =================
 */
-static qbool PR1VM_LumpFits(int ofs, int num, int elemsize, int filesize, const char *name)
+static qbool PR1VM_LumpFits(int ofs, int num, int elemsize, int filesize, const char *name, const char *label)
 {
 	// Bound by division (num <= (filesize - ofs) / elemsize) instead of the
 	// product ofs + num*elemsize, which wraps on a 32-bit size_t (i686) and would
 	// let a crafted num slip past. Same result on 32/64-bit.
 	if (ofs < (int)sizeof(dprograms_t) || ofs > filesize || num < 0 || elemsize <= 0 || num > (filesize - ofs) / elemsize) {
-		Con_Printf("CSQC: csprogs.dat rejected: bad %s lump (ofs=%d num=%d)\n", name, ofs, num);
+		Con_Printf("%s rejected: bad %s lump (ofs=%d num=%d)\n", label, name, ofs, num);
 		return false;
 	}
 	return true;
@@ -4942,7 +5455,7 @@ static int PR1VM_StmtWords(int op, int which)
 	}
 }
 
-static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
+static qbool PR1VM_ValidateClientV6(const byte *data, int filesize, const char *label, qbool allow_no_fields)
 {
 	dprograms_t h;
 	const dstatement_t *st;
@@ -4965,20 +5478,20 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 		return false;
 	}
 
-	if (!PR1VM_LumpFits(h.ofs_statements, h.numstatements, sizeof(dstatement_t), filesize, "statements") ||
-		!PR1VM_LumpFits(h.ofs_globaldefs, h.numglobaldefs, sizeof(ddef_t), filesize, "globaldefs") ||
-		!PR1VM_LumpFits(h.ofs_fielddefs, h.numfielddefs, sizeof(ddef_t), filesize, "fielddefs") ||
-		!PR1VM_LumpFits(h.ofs_functions, h.numfunctions, sizeof(dfunction_t), filesize, "functions") ||
-		!PR1VM_LumpFits(h.ofs_strings, h.numstrings, 1, filesize, "strings") ||
-		!PR1VM_LumpFits(h.ofs_globals, h.numglobals, sizeof(float), filesize, "globals")) {
+	if (!PR1VM_LumpFits(h.ofs_statements, h.numstatements, sizeof(dstatement_t), filesize, "statements", label) ||
+		!PR1VM_LumpFits(h.ofs_globaldefs, h.numglobaldefs, sizeof(ddef_t), filesize, "globaldefs", label) ||
+		!PR1VM_LumpFits(h.ofs_fielddefs, h.numfielddefs, sizeof(ddef_t), filesize, "fielddefs", label) ||
+		!PR1VM_LumpFits(h.ofs_functions, h.numfunctions, sizeof(dfunction_t), filesize, "functions", label) ||
+		!PR1VM_LumpFits(h.ofs_strings, h.numstrings, 1, filesize, "strings", label) ||
+		!PR1VM_LumpFits(h.ofs_globals, h.numglobals, sizeof(float), filesize, "globals", label)) {
 		return false;
 	}
 
 	if (h.numstatements < 1 || h.numfunctions < 1 || h.numstrings < 1 ||
 		h.numglobals < RESERVED_OFS ||
-		h.entityfields <= 0 || h.entityfields > CSQC_MAX_ENTITYFIELDS) {
-		Con_Printf("CSQC: csprogs.dat rejected: bad counts (stmt=%d func=%d str=%d glob=%d ef=%d)\n",
-			h.numstatements, h.numfunctions, h.numstrings, h.numglobals, h.entityfields);
+		h.entityfields < (allow_no_fields ? 0 : 1) || h.entityfields > CSQC_MAX_ENTITYFIELDS) {
+		Con_Printf("%s rejected: bad counts (stmt=%d func=%d str=%d glob=%d ef=%d)\n",
+			label, h.numstatements, h.numfunctions, h.numstrings, h.numglobals, h.entityfields);
 		return false;
 	}
 
@@ -5026,7 +5539,7 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 					continue;
 				}
 				if (lumps[a].ofs < lumps[b].ofs + lumps[b].len && lumps[b].ofs < lumps[a].ofs + lumps[a].len) {
-					Con_Printf("CSQC: csprogs.dat rejected: %s lump overlaps %s\n", lumps[a].name, lumps[b].name);
+					Con_Printf("%s rejected: %s lump overlaps %s\n", label, lumps[a].name, lumps[b].name);
 					return false;
 				}
 			}
@@ -5042,7 +5555,7 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 		int ops[3];
 
 		if (op > OP_BITOR) {
-			Con_Printf("CSQC: csprogs.dat rejected: bad opcode %d at statement %d\n", op, i);
+			Con_Printf("%s rejected: bad opcode %d at statement %d\n", label, op, i);
 			return false;
 		}
 
@@ -5063,7 +5576,7 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 			// stays inside the allocation.
 			words = ((op == OP_RETURN || op == OP_DONE) && j == 0) ? 1 : PR1VM_StmtWords(op, j);
 			if (ops[j] < 0 || ops[j] > h.numglobals - words) {
-				Con_Printf("CSQC: csprogs.dat rejected: statement %d operand out of range\n", i);
+				Con_Printf("%s rejected: statement %d operand out of range\n", label, i);
 				return false;
 			}
 		}
@@ -5079,8 +5592,8 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 		int width = (type == ev_vector) ? 3 : 1;
 
 		if (ofs + width > h.numglobals) {
-			Con_Printf("CSQC: csprogs.dat rejected: globaldef %d out of range (ofs=%d w=%d glob=%d)\n",
-				i, ofs, width, h.numglobals);
+			Con_Printf("%s rejected: globaldef %d out of range (ofs=%d w=%d glob=%d)\n",
+				label, i, ofs, width, h.numglobals);
 			return false;
 		}
 	}
@@ -5090,9 +5603,13 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 		int type = (int)(unsigned short)LittleShort((short)dd[i].type) & ~DEF_SAVEGLOBAL;
 		int width = (type == ev_vector) ? 3 : 1;
 
+		// Without entity fields only the void null def at offset 0 fits.
+		if (h.entityfields == 0 && type == ev_void) {
+			width = 0;
+		}
 		if (ofs + width > h.entityfields) {
-			Con_Printf("CSQC: csprogs.dat rejected: fielddef %d out of range (ofs=%d w=%d ef=%d)\n",
-				i, ofs, width, h.entityfields);
+			Con_Printf("%s rejected: fielddef %d out of range (ofs=%d w=%d ef=%d)\n",
+				label, i, ofs, width, h.entityfields);
 			return false;
 		}
 	}
@@ -5115,13 +5632,13 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 		// stub) right after PR1VM_LoadData, so none is left at 0.
 		// Function 0 legitimately has first == 0.
 		if (first < -CSQC_MAX_BUILTINS || (first > 0 && first >= h.numstatements)) {
-			Con_Printf("CSQC: csprogs.dat rejected: function %d first_statement out of range (%d)\n", i, first);
+			Con_Printf("%s rejected: function %d first_statement out of range (%d)\n", label, i, first);
 			return false;
 		}
 		// Overflow-safe: parm + loc must not be summed before the comparison
 		// (parm=1, loc=INT_MAX wraps to INT_MIN).
 		if (nparm < 0 || nparm > MAX_PARMS || parm < 0 || loc < 0 || parm > h.numglobals || loc > h.numglobals - parm) {
-			Con_Printf("CSQC: csprogs.dat rejected: function %d parms/locals out of range\n", i);
+			Con_Printf("%s rejected: function %d parms/locals out of range\n", label, i);
 			return false;
 		}
 		// parm_size: each 0..3 (byte) and the word sum must fit locals;
@@ -5129,13 +5646,13 @@ static qbool PR1VM_ValidateClientV6(const byte *data, int filesize)
 		for (k = 0; k < nparm; k++) {
 			int ps = (int)fn[i].parm_size[k];
 			if (ps > 3) {
-				Con_Printf("CSQC: csprogs.dat rejected: function %d parm_size out of range (%d)\n", i, ps);
+				Con_Printf("%s rejected: function %d parm_size out of range (%d)\n", label, i, ps);
 				return false;
 			}
 			sum += ps;
 		}
 		if (sum > loc) {
-			Con_Printf("CSQC: csprogs.dat rejected: function %d parm_size sum %d > locals %d\n", i, sum, loc);
+			Con_Printf("%s rejected: function %d parm_size sum %d > locals %d\n", label, i, sum, loc);
 			return false;
 		}
 	}
@@ -5152,9 +5669,9 @@ false + Con_Printf (no SV_Error). Validates the structure before executing
 server-supplied bytes.
 =================
 */
-static qbool PR1VM_LoadClientV6(pr1vm_t *vm, const byte *data, int filesize)
+qbool PR1VM_LoadClientV6(pr1vm_t *vm, const byte *data, int filesize, const char *label, qbool allow_no_fields, const csqcvm_namedbuiltins_t *named)
 {
-	if (!PR1VM_ValidateClientV6(data, filesize)) {
+	if (!PR1VM_ValidateClientV6(data, filesize, label, allow_no_fields)) {
 		return false;
 	}
 
@@ -5162,7 +5679,7 @@ static qbool PR1VM_LoadClientV6(pr1vm_t *vm, const byte *data, int filesize)
 	// Resolve `#0` name-mapped builtins now that functions are host-endian, so no
 	// i>0 function is left with first_statement == 0 (the validator allows it; the
 	// interpreter would otherwise enter statement -1).
-	CSQCVM_ResolveNamedBuiltins(vm);
+	CSQCVM_ResolveNamedBuiltins(vm, named);
 	return true;
 }
 
@@ -5201,7 +5718,7 @@ static void PR1VM_CSQCSmoke_f(void)
 	// cleanup (incl. Q_free of the builtin table), then reload
 	PR1VM_UnLoad(vm);
 	vm->get_string = CSQC_Client_GetString; // bounded untrusted csprogs strings
-	if (!PR1VM_LoadClientV6(vm, data, filesize)) {
+	if (!PR1VM_LoadClientV6(vm, data, filesize, CSQC_PROGS_LABEL, false, &csqcvm_csprogs_named)) {
 		Con_Printf("csqc_smoke: v6 load failed\n");
 		return;
 	}
@@ -5209,11 +5726,10 @@ static void PR1VM_CSQCSmoke_f(void)
 	// Own string pool (back-pointer in host_udata). No GC for the debug instance
 	// (no host_postcall, no arena): its temp strings live until the next run.
 	CSQC_Client_FreeTempStrings(&csqc_smoke_strpool);
+	CSQC_Client_BufReset(&csqc_smoke_strpool);
 	memset(&csqc_smoke_strpool, 0, sizeof(csqc_smoke_strpool));
-	vm->host_udata = &csqc_smoke_strpool;
-	vm->strtbl = csqc_smoke_strpool.strtbl;
-	vm->newstrtbl = csqc_smoke_strpool.newstrtbl;
-	vm->numstr = &csqc_smoke_strpool.numstr;
+	csqc_smoke_strpool.rules = &s_csqc_rules;
+	CSQC_Client_BindStringPool(vm, &csqc_smoke_strpool);
 
 	Con_Printf("csqc_smoke: client (v6): statements=%d functions=%d globals=%d"
 			   " (server PR1: statements=%d functions=%d)\n",
@@ -5292,7 +5808,7 @@ static void CSQC_Client_ProgsCheck_f(void)
 	do { if (cond) pass++; else { fail++; Con_Printf ("[CSQC-TEST] FAIL %s\n", name); } } while (0)
 
 	// 1) the real file must pass validation
-	PC_CHECK("clean-accepted", PR1VM_ValidateClientV6(data, filesize));
+	PC_CHECK("clean-accepted", PR1VM_ValidateClientV6(data, filesize, CSQC_PROGS_LABEL, false));
 
 	// 2) corrupted copies must be rejected (scratch copy, LE-safe writes)
 	buf = (byte *)Q_malloc(filesize);
@@ -5304,25 +5820,25 @@ static void CSQC_Client_ProgsCheck_f(void)
 
 	memcpy(buf, data, filesize);
 	h->ofs_functions = LittleLong(filesize + 4096);
-	PC_CHECK("ofs-functions-oob", !PR1VM_ValidateClientV6(buf, filesize));
+	PC_CHECK("ofs-functions-oob", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 	memcpy(buf, data, filesize);
 	h->numstatements = LittleLong(0x7fffffff);
-	PC_CHECK("numstatements-huge", !PR1VM_ValidateClientV6(buf, filesize));
+	PC_CHECK("numstatements-huge", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 	memcpy(buf, data, filesize);
 	h->numglobals = LittleLong(0x7fffffff);
-	PC_CHECK("numglobals-huge", !PR1VM_ValidateClientV6(buf, filesize));
+	PC_CHECK("numglobals-huge", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 	memcpy(buf, data, filesize);
 	h->version = LittleLong(7);
-	PC_CHECK("bad-version", !PR1VM_ValidateClientV6(buf, filesize));
+	PC_CHECK("bad-version", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 	memcpy(buf, data, filesize);
-	PC_CHECK("tiny-size", !PR1VM_ValidateClientV6(buf, 8));
+	PC_CHECK("tiny-size", !PR1VM_ValidateClientV6(buf, 8, CSQC_PROGS_LABEL, false));
 
 	memset(buf, 0, filesize);
-	PC_CHECK("zeroed", !PR1VM_ValidateClientV6(buf, filesize));
+	PC_CHECK("zeroed", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 	// 2b) OP_STOREP_V vector source width: a == numglobals-1 must be rejected
 	// (interpreter reads globals[a+1..a+2]), a == numglobals-3 must be accepted.
@@ -5337,14 +5853,14 @@ static void CSQC_Client_ProgsCheck_f(void)
 		st->a = (short)LittleShort((short)(numglobals - 1));
 		st->b = (short)LittleShort(0);
 		st->c = (short)LittleShort(0);
-		PC_CHECK("storep_v-a-vector-oob", !PR1VM_ValidateClientV6(buf, filesize));
+		PC_CHECK("storep_v-a-vector-oob", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 		memcpy(buf, data, filesize);
 		st->op = (unsigned short)LittleShort((short)OP_STOREP_V);
 		st->a = (short)LittleShort((short)(numglobals - 3));
 		st->b = (short)LittleShort(0);
 		st->c = (short)LittleShort(0);
-		PC_CHECK("storep_v-a-vector-edge", PR1VM_ValidateClientV6(buf, filesize));
+		PC_CHECK("storep_v-a-vector-edge", PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 	}
 
 	// 2c) OP_STORE_V vector width: both a (source) and b (dest) are 3 words;
@@ -5360,14 +5876,14 @@ static void CSQC_Client_ProgsCheck_f(void)
 		st->a = (short)LittleShort((short)(numglobals - 1));
 		st->b = (short)LittleShort(0);
 		st->c = (short)LittleShort(0);
-		PC_CHECK("store_v-a-vector-oob", !PR1VM_ValidateClientV6(buf, filesize));
+		PC_CHECK("store_v-a-vector-oob", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 		memcpy(buf, data, filesize);
 		st->op = (unsigned short)LittleShort((short)OP_STORE_V);
 		st->a = (short)LittleShort((short)(numglobals - 3));
 		st->b = (short)LittleShort((short)(numglobals - 3));
 		st->c = (short)LittleShort(0);
-		PC_CHECK("store_v-a-vector-edge", PR1VM_ValidateClientV6(buf, filesize));
+		PC_CHECK("store_v-a-vector-edge", PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 	}
 
 	// 2d) defs: an offset at/past the lump end must be rejected (width-aware).
@@ -5387,7 +5903,7 @@ static void CSQC_Client_ProgsCheck_f(void)
 			dd = (ddef_t *)(buf + ofs_gd);
 			dd->type = (unsigned short)LittleShort((short)ev_float);
 			dd->ofs = (unsigned short)LittleShort((short)numglobals);
-			PC_CHECK("globaldef-ofs-oob", !PR1VM_ValidateClientV6(buf, filesize));
+			PC_CHECK("globaldef-ofs-oob", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 		}
 		else {
 			Con_Printf("csqc_progscheck: skip globaldef-ofs-oob (numglobaldefs=0)\n");
@@ -5398,7 +5914,7 @@ static void CSQC_Client_ProgsCheck_f(void)
 			dd = (ddef_t *)(buf + ofs_fd);
 			dd->type = (unsigned short)LittleShort((short)ev_float);
 			dd->ofs = (unsigned short)LittleShort((short)entityfields);
-			PC_CHECK("fielddef-ofs-oob", !PR1VM_ValidateClientV6(buf, filesize));
+			PC_CHECK("fielddef-ofs-oob", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 		}
 		else {
 			Con_Printf("csqc_progscheck: skip fielddef-ofs-oob (numfielddefs=0)\n");
@@ -5416,7 +5932,7 @@ static void CSQC_Client_ProgsCheck_f(void)
 			fnp = (dfunction_t *)(buf + ofs_fn);
 			fnp->numparms = LittleLong(1);
 			fnp->parm_size[0] = 4;
-			PC_CHECK("parm_size-oob", !PR1VM_ValidateClientV6(buf, filesize));
+			PC_CHECK("parm_size-oob", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 		}
 		else {
 			Con_Printf("csqc_progscheck: skip parm_size-oob (numfunctions=0)\n");
@@ -5434,17 +5950,17 @@ static void CSQC_Client_ProgsCheck_f(void)
 			memcpy(buf, data, filesize);
 			fnp = (dfunction_t *)(buf + ofs_fn);
 			fnp[1].first_statement = LittleLong(INT_MIN);
-			PC_CHECK("firststmt-intmin", !PR1VM_ValidateClientV6(buf, filesize));
+			PC_CHECK("firststmt-intmin", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 			memcpy(buf, data, filesize);
 			fnp = (dfunction_t *)(buf + ofs_fn);
 			fnp[1].first_statement = LittleLong(0);
-			PC_CHECK("firststmt-zero-nonfirst-ok", PR1VM_ValidateClientV6(buf, filesize));
+			PC_CHECK("firststmt-zero-nonfirst-ok", PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 			memcpy(buf, data, filesize);
 			fnp = (dfunction_t *)(buf + ofs_fn);
 			fnp[1].first_statement = LittleLong(-1);
-			PC_CHECK("firststmt-builtin-ok", PR1VM_ValidateClientV6(buf, filesize));
+			PC_CHECK("firststmt-builtin-ok", PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 		}
 		else {
 			Con_Printf("csqc_progscheck: skip first_statement cases (numfunctions<2)\n");
@@ -5458,12 +5974,12 @@ static void CSQC_Client_ProgsCheck_f(void)
 		memcpy(buf, data, filesize);
 		h = (dprograms_t *)buf;
 		h->numstatements = LittleLong(0x40000000);
-		PC_CHECK("lump-division-wrap", !PR1VM_ValidateClientV6(buf, filesize));
+		PC_CHECK("lump-division-wrap", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 
 		memcpy(buf, data, filesize);
 		h = (dprograms_t *)buf;
 		h->entityfields = LittleLong(0x40000000);
-		PC_CHECK("entityfields-cap", !PR1VM_ValidateClientV6(buf, filesize));
+		PC_CHECK("entityfields-cap", !PR1VM_ValidateClientV6(buf, filesize, CSQC_PROGS_LABEL, false));
 	}
 
 	Q_free(buf);
@@ -5593,14 +6109,15 @@ static qbool CSQC_Client_Load(const char *path)
 
 	// Release state of a previous load before the memset.
 	CSQC_Client_FreeArena();
-	CSQC_Client_BufReset();
+	CSQC_Client_BufReset(&s_csqc.strpool);
 	CSQC_Client_DeltaReset();
 	CSQC_Client_ViewReset();
 	CSQC_Client_ModelReset();
 	CSQCVM_ClearParticleEffects();
 	CSQC_Client_FreeStringPool();
 	CSQC_Client_DrawFontScaleReset();
-	CSQC_Client_ClearAutocvars();
+	CSQCVM_ClearAutocvars(&s_csqc.strpool);
+	s_autocvars_created = 0;
 
 	Q_free(s_csqc.module_data);
 	s_csqc.module_data = NULL;
@@ -5631,6 +6148,7 @@ static qbool CSQC_Client_Load(const char *path)
 	s_csqc.f_movetype = s_csqc.f_flags = s_csqc.f_gravity = s_csqc.f_pmove_flags = -1;
 	s_csqc.f_modelindex = s_csqc.f_skin = -1;
 	s_csqc.f_frame = s_csqc.f_effects = s_csqc.f_colormap = s_csqc.f_drawmask = -1;
+	s_csqc.f_frame1time = s_csqc.f_frame2time = -1;
 	s_csqc.f_think = s_csqc.f_nextthink = -1;
 	s_csqc.g_localentnum = -1;
 	s_csqc.in_timelength = s_csqc.in_angles = s_csqc.in_movevalues = -1;
@@ -5657,7 +6175,7 @@ static qbool CSQC_Client_Load(const char *path)
 	vm->stateop = CSQC_Client_StateOp;
 	vm->host_postcall = CSQC_Client_StringGC;
 
-	if (!PR1VM_LoadClientV6(vm, data, filesize)) {
+	if (!PR1VM_LoadClientV6(vm, data, filesize, CSQC_PROGS_LABEL, false, &csqcvm_csprogs_named)) {
 		Con_Printf("CSQC: %s load failed (v6)\n", path);
 		Q_free(data);
 		s_csqc.module_data = NULL;
@@ -5679,11 +6197,8 @@ static qbool CSQC_Client_Load(const char *path)
 		vm->global_struct = (globalvars_t *)globals;
 	}
 
-	// host_udata is the pool back-pointer for PR1VM_ClientSetString.
-	vm->host_udata = &s_csqc.strpool;
-	vm->strtbl = s_csqc.strpool.strtbl;
-	vm->newstrtbl = s_csqc.strpool.newstrtbl;
-	vm->numstr = &s_csqc.strpool.numstr;
+	s_csqc.strpool.rules = &s_csqc_rules;
+	CSQC_Client_BindStringPool(vm, &s_csqc.strpool);
 
 	CSQCVM_RegisterBuiltins(vm);
 
@@ -5794,6 +6309,8 @@ static qbool CSQC_Client_Load(const char *path)
 	s_csqc.f_effects = CSQC_Client_FindField(vm, "effects");
 	s_csqc.f_colormap = CSQC_Client_FindField(vm, "colormap");
 	s_csqc.f_drawmask = CSQC_Client_FindField(vm, "drawmask");
+	s_csqc.f_frame1time = CSQC_Client_FindField(vm, "frame1time");
+	s_csqc.f_frame2time = CSQC_Client_FindField(vm, "frame2time");
 	s_csqc.f_think = CSQC_Client_FindField(vm, "think");
 	s_csqc.f_nextthink = CSQC_Client_FindField(vm, "nextthink");
 	s_csqc.g_localentnum = PR1VM_FindGlobal(vm, "player_localentnum");
@@ -5830,7 +6347,7 @@ static qbool CSQC_Client_Load(const char *path)
 	CSQC_Client_OffsetCacheResolve(vm);
 
 	s_csqc.loaded = true;
-	CSQC_Client_FindAutocvars(vm);
+	CSQCVM_FindAutocvars(vm);
 
 	Con_DPrintf("CSQC: loaded %s (%d statements, crc=0x%x), funcs i=%d w=%d u=%d "
 				"c=%d s=%d eu=%d er=%d pe=%d if=%d ie=%d time=%d\n",
@@ -6257,7 +6774,7 @@ static void CSQC_Client_RunFrameThink(void)
 			float *base, nt;
 			int thinkfunc;
 
-			if (!s_used[slot]) {
+			if (!CSQC_Client_EntUsed(slot)) {
 				continue;
 			}
 			base = (float *)((byte *)vm->game_edicts + (size_t)slot * vm->edict_size);
@@ -6306,7 +6823,8 @@ CSQC_Client_NotMenu / CSQC_Client_KeynumToQC / CSQC_Client_QCToKeynum
 
 The internal ezq domain is keys.h (K_*, K_MOUSE1=200, K_MWHEELUP=244); the QC/CSQC
 contract is DP numbering. The module receives/returns only QC codes; unknown keys
-pass as the negated engine keynum, so the round-trip is preserved.
+and the right-hand modifiers pass as the negated engine keynum, so the round-trip is
+preserved.
 =================
 */
 qbool CSQC_Client_NotMenu(void)
@@ -6330,14 +6848,11 @@ int CSQC_Client_KeynumToQC(int keynum)
 		case K_RIGHTARROW:
 			return 131;
 
-			// Both sides of the modifiers map to the same QC code, so a module's
-			// `scanx == K_SHIFT` matches the right Shift too.
-		case K_LALT:
-		case K_RALT: return 132;
-		case K_LCTRL:
-		case K_RCTRL: return 133;
-		case K_LSHIFT:
-		case K_RSHIFT: return 134;
+			// Only the left-hand modifiers have QC codes; the right-hand ones pass
+			// as negated key numbers.
+		case K_LALT: return 132;
+		case K_LCTRL: return 133;
+		case K_LSHIFT: return 134;
 
 		case K_F1: return 135;
 		case K_F2: return 136;
@@ -6697,9 +7212,8 @@ void CSQC_Client_SignonFrame(void)
 =================
 CSQC_Client_Frame
 
-Once per client frame, when the entities for the frame are linked
-(CL_LinkEntities), whether or not anything is drawn: publishes the per-frame
-globals and runs the deltalisten bridges.
+Once per client frame, from CL_LinkEntities ahead of the engine's entity link,
+whether or not anything is drawn: publishes the per-frame globals.
 =================
 */
 void CSQC_Client_Frame(void)
@@ -6733,11 +7247,6 @@ void CSQC_Client_Frame(void)
 		s_csqc.vm.globals[s_csqc.global_gamespeed] = !(cl.paused & PAUSED_SERVER);
 	}
 	CSQC_Client_PublishSimGlobals();
-
-	CSQC_Client_DeltaPlayers(vm);
-	if (!s_csqc.errored) {
-		CSQC_Client_DeltaEntities(vm);
-	}
 
 	// With an active CSQC cursor, send the absolute mouse position to the module
 	// only when it changed since last frame.
@@ -7086,6 +7595,10 @@ void CSQC_Client_Precache(int ptype, int pidx, const char *name)
 				}
 			}
 			cl.model_precache[pidx] = m;
+			// Once the map is loaded, its alias model buffers were built without it
+			if (cl.worldmodel) {
+				R_AliasModelListedLate(m);
+			}
 		}
 	}
 	else if (ptype == FTEPC_SOUND) {
@@ -8021,8 +8534,10 @@ cl_pred.c):
 - the movement command comes from the input_* globals (the module calls
   getinputstate(seq) before #347); fallback - the last recorded usercmd (if input_*
   are not declared);
-- the solid set is rebuilt inside the call (CL_SetSolidEntities + Players); entity
-  fields .mins/.maxs/.gravity/.pmove_flags/.flags; writes .origin/.velocity/.angles,
+- the solid set is rebuilt inside the call (CL_SetSolidEntities + Players + the
+  module's SOLID_BSP brush entities at their .origin, unrotated; a deltalisten
+  packet entity is in it once, as its packet entry); entity fields
+  .mins/.maxs/.gravity/.pmove_flags/.flags; writes .origin/.velocity/.angles,
   .flags (FL_ONGROUND), .pmove_flags (PMF_JUMP_HELD);
 - chunks <=50 ms (as cl_pred.c).
 
@@ -8044,6 +8559,76 @@ The entity box maps onto the global player_mins/maxs (other players' box is the 
 #define CSQC_PHYSICS_MAX_MSECS	1000	// defensive cap for #347 (module input_timelength)
 
 static playermove_t s_physics_saved_pmove; // too large for the stack
+
+// playermove_t's scalar fields lie before, between and after its two arrays; bounds taken
+// from the arrays keep fields added to the struct later inside the scalar regions.
+#define CSQC_PMOVE_PHYSENTS_END		(offsetof(playermove_t, physents) + sizeof(pmove.physents))
+#define CSQC_PMOVE_TOUCHINDEX_END	(offsetof(playermove_t, touchindex) + sizeof(pmove.touchindex))
+
+#ifdef C_ASSERT
+C_ASSERT(CSQC_PMOVE_PHYSENTS_END <= offsetof(playermove_t, touchindex));
+#endif
+
+// Copies the scalar fields and the array entries src has in use, below its numphysent and
+// numtouch: a whole-struct copy is about 123 KB and #347 runs many times a frame.
+static void CSQC_Client_CopyPmoveInUse(playermove_t *dst, const playermove_t *src)
+{
+	memcpy(dst, src, offsetof(playermove_t, physents));
+	// Entry 0 is the world and is read whatever numphysent is.
+	memcpy(dst->physents, src->physents, (size_t)max(src->numphysent, 1) * sizeof(src->physents[0]));
+	memcpy((byte *)dst + CSQC_PMOVE_PHYSENTS_END, (const byte *)src + CSQC_PMOVE_PHYSENTS_END,
+		offsetof(playermove_t, touchindex) - CSQC_PMOVE_PHYSENTS_END);
+	memcpy(dst->touchindex, src->touchindex, (size_t)src->numtouch * sizeof(src->touchindex[0]));
+	memcpy((byte *)dst + CSQC_PMOVE_TOUCHINDEX_END, (const byte *)src + CSQC_PMOVE_TOUCHINDEX_END,
+		sizeof(playermove_t) - CSQC_PMOVE_TOUCHINDEX_END);
+}
+
+// The arrays are left as they are: the solid set is rebuilt and the touch list restarted
+// before the move reads them.
+static void CSQC_Client_ClearPmoveScalars(void)
+{
+	memset(&pmove, 0, offsetof(playermove_t, physents));
+	memset((byte *)&pmove + CSQC_PMOVE_PHYSENTS_END, 0, offsetof(playermove_t, touchindex) - CSQC_PMOVE_PHYSENTS_END);
+	memset((byte *)&pmove + CSQC_PMOVE_TOUCHINDEX_END, 0, sizeof(playermove_t) - CSQC_PMOVE_TOUCHINDEX_END);
+}
+
+// Appends the module's SOLID_BSP entities with an inline model at their .origin, angles
+// ignored. They come after the engine's solids, so a full set leaves out the highest slots.
+// A deltalisten packet entity is left out; its packet entry is already in the set.
+static void CSQC_Client_AddSolidBrushes(pr1vm_t *vm, int skipslot)
+{
+	int ofs_solid = s_fieldcache[CSQC_FLD_SOLID];
+	int ofs_mi = s_fieldcache[CSQC_FLD_MODELINDEX];
+	int ofs_org = s_fieldcache[CSQC_FLD_ORIGIN];
+	int slot;
+
+	if (ofs_solid < 0 || ofs_mi < 0 || ofs_org < 0) {
+		return;
+	}
+	for (slot = 1; slot < s_csqc.ents.count; slot++) {
+		float *base;
+		cmodel_t *cm;
+		int num = s_slotnum[slot];
+
+		if (!CSQC_Client_EntUsed(slot) || slot == skipslot) {
+			continue;
+		}
+		if (num > 0 && num < CSQC_MAX_NUM && s_delta_slot[num] == slot) {
+			continue;
+		}
+		base = (float *)((byte *)vm->game_edicts + (size_t)slot * vm->edict_size);
+		if (Q_ftoi(base[ofs_solid]) != CSQC_SOLID_BSP) {
+			continue;
+		}
+		cm = CSQC_Client_ClipModelForIndex(CSQC_Client_ModelIndexFromFloat(base[ofs_mi]));
+		if (!cm) {
+			continue;
+		}
+		if (!CL_AddSolidBrush(cm, base + ofs_org)) {
+			break;
+		}
+	}
+}
 
 void CSQC_Client_RunPlayerPhysics(int entnum)
 {
@@ -8068,9 +8653,9 @@ void CSQC_Client_RunPlayerPhysics(int entnum)
 	// pmove/movevars carry the frame's prediction state (CL_PredictMove appends to
 	// pmove.numphysent from the last parse); run on scratch and put them back.
 	saved_pmove = &s_physics_saved_pmove;
-	*saved_pmove = pmove;
+	CSQC_Client_CopyPmoveInUse(saved_pmove, &pmove);
 	saved_movevars = movevars;
-	memset(&pmove, 0, sizeof(pmove));
+	CSQC_Client_ClearPmoveScalars();
 
 	if (s_csqc.in_timelength >= 0 || s_csqc.in_angles >= 0 || s_csqc.in_movevalues >= 0) {
 		// msecs = input_timelength*1000; a zero/negative duration means no
@@ -8161,9 +8746,10 @@ void CSQC_Client_RunPlayerPhysics(int entnum)
 		movevars.entgravity = base[s_csqc.f_gravity];
 	}
 
-	// Solid set: world + packet entities + predicted player boxes, minus the
-	// simulated entity itself (by .entnum). A pure CSQC entity skips nothing, so it
-	// collides with the local player too.
+	// Solid set: world + packet entities + predicted player boxes + the module's SOLID_BSP
+	// entities other than deltalisten ones, minus the simulated entity itself (by .entnum,
+	// and by slot among the module's). A pure CSQC entity has no .entnum, so it collides
+	// with the local player too.
 	CL_SetSolidEntities();
 	if (skipnum > 0) {
 		int n = 1;
@@ -8175,6 +8761,7 @@ void CSQC_Client_RunPlayerPhysics(int entnum)
 		pmove.numphysent = n;
 	}
 	CL_SetSolidPlayers((skipnum >= 1 && skipnum <= MAX_CLIENTS) ? skipnum - 1 : -1);
+	CSQC_Client_AddSolidBrushes(vm, entnum);
 
 	while (msecs > 0) {
 		int step = (msecs > 50) ? 50 : msecs;
@@ -8211,16 +8798,59 @@ void CSQC_Client_RunPlayerPhysics(int entnum)
 	CSQC_Client_LinkBounds(vm, entnum);
 
 restore:
-	pmove = *saved_pmove;
+	CSQC_Client_CopyPmoveInUse(&pmove, saved_pmove);
 	movevars = saved_movevars;
 }
 
-static csqc_buf_t *CSQC_Client_BufAt(int handle)
+// #640 V_CalcRefdef: clearscene's view reset, then VF_ORIGIN and VF_ANGLES set to the engine's
+// first-person view for the entity's origin, velocity and FL_ONGROUND.
+void CSQC_Client_CalcRefdef(int entnum)
 {
-	if (handle < 1 || handle > s_numbufs || !s_bufs[handle - 1].inuse) {
+	pr1vm_t *vm = &s_csqc.vm;
+	float *base;
+	vec3_t origin, velocity;
+	qbool onground;
+
+	if (!CSQC_Client_InUpdateView()) {
+		return;
+	}
+	if (entnum <= 0 || entnum >= CSQC_MAX_EDICTS) {
+		return;
+	}
+
+	base = (float *)((byte *)vm->game_edicts + (size_t)entnum * vm->edict_size);
+	if (s_csqc.f_origin >= 0) {
+		VectorCopy(base + s_csqc.f_origin, origin);
+	}
+	else {
+		VectorClear(origin);
+	}
+	if (s_csqc.f_velocity >= 0) {
+		VectorCopy(base + s_csqc.f_velocity, velocity);
+	}
+	else {
+		VectorClear(velocity);
+	}
+	onground = s_csqc.f_flags >= 0 && ((Q_ftoi(base[s_csqc.f_flags])) & CSQC_FL_ONGROUND) != 0;
+
+	CSQC_Client_ResetViewProps();
+	if (!V_CalcRefdefAt(origin, velocity, onground)) {
+		return;
+	}
+	VectorCopy(r_refdef.vieworg, s_vp_origin);
+	VectorCopy(r_refdef.viewangles, s_vp_angles);
+	s_vp_origin_set = s_vp_angles_set = true;
+	s_vp_on = true;
+}
+
+static csqc_buf_t *CSQC_Client_BufAt(pr1vm_t *vm, int handle)
+{
+	const csqc_strpool_t *pool = (const csqc_strpool_t *)vm->host_udata;
+
+	if (handle < 1 || handle > pool->numbufs || !pool->bufs[handle - 1].inuse) {
 		return NULL;
 	}
-	return &s_bufs[handle - 1];
+	return &pool->bufs[handle - 1];
 }
 
 static void CSQC_Client_BufClear(csqc_buf_t *b)
@@ -8236,47 +8866,49 @@ static void CSQC_Client_BufClear(csqc_buf_t *b)
 	b->num = b->cap = 0;
 }
 
-int CSQC_Client_BufCreate(void)
+int CSQC_Client_BufCreate(pr1vm_t *vm)
 {
+	csqc_strpool_t *pool = (csqc_strpool_t *)vm->host_udata;
 	int i;
 
-	for (i = 0; i < s_numbufs; i++) {
-		if (!s_bufs[i].inuse) {
+	for (i = 0; i < pool->numbufs; i++) {
+		if (!pool->bufs[i].inuse) {
 			break;
 		}
 	}
-	if (i == s_numbufs) {
-		csqc_buf_t *nb = (csqc_buf_t *)Q_realloc(s_bufs, sizeof(*s_bufs) * (s_numbufs + 1));
+	if (i == pool->numbufs) {
+		csqc_buf_t *nb = (csqc_buf_t *)Q_realloc(pool->bufs, sizeof(*pool->bufs) * (pool->numbufs + 1));
 		if (!nb) {
 			return -1;
 		}
-		s_bufs = nb;
-		s_numbufs++;
+		pool->bufs = nb;
+		pool->numbufs++;
 	}
-	memset(&s_bufs[i], 0, sizeof(s_bufs[i]));
-	s_bufs[i].inuse = true;
+	memset(&pool->bufs[i], 0, sizeof(pool->bufs[i]));
+	pool->bufs[i].inuse = true;
 	return i + 1;
 }
 
-void CSQC_Client_BufDel(int handle)
+void CSQC_Client_BufDel(pr1vm_t *vm, int handle)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 	if (b) {
 		CSQC_Client_BufClear(b);
 		b->inuse = false;
 	}
 }
 
-int CSQC_Client_BufGetSize(int handle)
+int CSQC_Client_BufGetSize(pr1vm_t *vm, int handle)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 	return b ? b->num : 0;
 }
 
 #define CSQC_MAX_BUF_INDEX	(1024 * 1024)	// sanity limit
 
-static qbool CSQC_Client_BufEnsure(csqc_buf_t *b, int idx)
+static qbool CSQC_Client_BufEnsure(pr1vm_t *vm, csqc_buf_t *b, int idx)
 {
+	const csqcvm_rules_t *rules = ((const csqc_strpool_t *)vm->host_udata)->rules;
 	char **ns;
 	int ncap;
 
@@ -8284,7 +8916,7 @@ static qbool CSQC_Client_BufEnsure(csqc_buf_t *b, int idx)
 		return true;
 	}
 	if (idx > CSQC_MAX_BUF_INDEX) {
-		Con_DPrintf("CSQC: string buffer index %d outside sanity range\n", idx);
+		rules->limit_message("%s: string buffer index %d outside sanity range\n", rules->label, idx);
 		return false;
 	}
 	ncap = idx + 256;
@@ -8298,11 +8930,11 @@ static qbool CSQC_Client_BufEnsure(csqc_buf_t *b, int idx)
 	return true;
 }
 
-static qbool CSQC_Client_BufStore(csqc_buf_t *b, int idx, const char *s)
+static qbool CSQC_Client_BufStore(pr1vm_t *vm, csqc_buf_t *b, int idx, const char *s)
 {
 	char *c;
 
-	if (idx < 0 || !CSQC_Client_BufEnsure(b, idx)) {
+	if (idx < 0 || !CSQC_Client_BufEnsure(vm, b, idx)) {
 		return false;
 	}
 	c = Q_strdup(s ? s : "");
@@ -8318,9 +8950,9 @@ static qbool CSQC_Client_BufStore(csqc_buf_t *b, int idx, const char *s)
 }
 
 // order != 0: append at num; order == 0: first hole below num, else append.
-int CSQC_Client_BufAdd(int handle, const char *s, int order)
+int CSQC_Client_BufAdd(pr1vm_t *vm, int handle, const char *s, int order)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 	int idx;
 
 	if (!b) {
@@ -8334,12 +8966,12 @@ int CSQC_Client_BufAdd(int handle, const char *s, int order)
 			}
 		}
 	}
-	return CSQC_Client_BufStore(b, idx, s) ? idx : -1;
+	return CSQC_Client_BufStore(vm, b, idx, s) ? idx : -1;
 }
 
-const char *CSQC_Client_BufGet(int handle, int idx)
+const char *CSQC_Client_BufGet(pr1vm_t *vm, int handle, int idx)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 
 	if (!b || idx < 0 || idx >= b->num) {
 		return NULL;
@@ -8347,17 +8979,17 @@ const char *CSQC_Client_BufGet(int handle, int idx)
 	return b->str[idx];
 }
 
-int CSQC_Client_BufSet(int handle, int idx, const char *s)
+int CSQC_Client_BufSet(pr1vm_t *vm, int handle, int idx, const char *s)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 
-	return b ? CSQC_Client_BufStore(b, idx, s) : 0;
+	return b ? CSQC_Client_BufStore(vm, b, idx, s) : 0;
 }
 
 // Leaves a hole; later indices and num stay put.
-int CSQC_Client_BufFree(int handle, int idx)
+int CSQC_Client_BufFree(pr1vm_t *vm, int handle, int idx)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 
 	if (!b || idx < 0 || idx >= b->num) {
 		return 0;
@@ -8367,10 +8999,10 @@ int CSQC_Client_BufFree(int handle, int idx)
 	return 1;
 }
 
-int CSQC_Client_BufCopy(int from, int to)
+int CSQC_Client_BufCopy(pr1vm_t *vm, int from, int to)
 {
-	csqc_buf_t *f = CSQC_Client_BufAt(from);
-	csqc_buf_t *t = CSQC_Client_BufAt(to);
+	csqc_buf_t *f = CSQC_Client_BufAt(vm, from);
+	csqc_buf_t *t = CSQC_Client_BufAt(vm, to);
 	int i;
 
 	if (!f || !t) {
@@ -8409,9 +9041,9 @@ static int CSQC_Client_BufSortCmp(const void *pa, const void *pb)
 	return s_bufsort_backward ? -cmp : cmp;
 }
 
-int CSQC_Client_BufSort(int handle, int prefixlen, int backward)
+int CSQC_Client_BufSort(pr1vm_t *vm, int handle, int prefixlen, int backward)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 	int s, d;
 
 	if (!b) {
@@ -8435,11 +9067,10 @@ int CSQC_Client_BufSort(int handle, int prefixlen, int backward)
 	return 1;
 }
 
-// Heap result (caller frees), NULL for a bad handle. Holes are skipped and glue
-// only separates non-empty output.
-char *CSQC_Client_BufImplode(int handle, const char *glue)
+// Holes are skipped and glue only separates non-empty output.
+char *CSQC_Client_BufImplode(pr1vm_t *vm, int handle, const char *glue)
 {
-	csqc_buf_t *b = CSQC_Client_BufAt(handle);
+	csqc_buf_t *b = CSQC_Client_BufAt(vm, handle);
 	size_t gl, len = 0, o = 0;
 	char *out;
 	int i;
@@ -8479,18 +9110,18 @@ char *CSQC_Client_BufImplode(int handle, const char *glue)
 	return out;
 }
 
-void CSQC_Client_BufReset(void)
+void CSQC_Client_BufReset(csqc_strpool_t *pool)
 {
 	int i;
 
-	for (i = 0; i < s_numbufs; i++) {
-		if (s_bufs[i].inuse) {
-			CSQC_Client_BufClear(&s_bufs[i]);
+	for (i = 0; i < pool->numbufs; i++) {
+		if (pool->bufs[i].inuse) {
+			CSQC_Client_BufClear(&pool->bufs[i]);
 		}
 	}
-	Q_free(s_bufs);
-	s_bufs = NULL;
-	s_numbufs = 0;
+	Q_free(pool->bufs);
+	pool->bufs = NULL;
+	pool->numbufs = 0;
 }
 
 // Module commands, binds (#630) and cvars (#93/#72) must not outlive the session.
@@ -8530,7 +9161,7 @@ void CSQC_Client_Disconnect(void)
 		s_csqc.vm.abortbuf = NULL; // drop the abandoned frame's unwind target
 		s_csqc.errored = true;  // module defunct: never executed again before unload
 		s_csqc.teardown_deferred = true;
-		CSQC_Client_ClearAutocvars();
+		CSQCVM_ClearAutocvars(&s_csqc.strpool);
 		CSQC_Client_ClearRegistrations();
 		return;
 	}
@@ -8542,7 +9173,7 @@ void CSQC_Client_Disconnect(void)
 			s_in_shutdown = false;
 		}
 		// The autocvar globals go away with the VM below.
-		CSQC_Client_ClearAutocvars();
+		CSQCVM_ClearAutocvars(&s_csqc.strpool);
 		PR1VM_UnLoad(&s_csqc.vm);
 	}
 	// The VM no longer references the csprogs buffer after UnLoad (this also
@@ -8554,12 +9185,8 @@ void CSQC_Client_Disconnect(void)
 	CSQC_Client_ClearRegistrations();
 	// before the memset, while the pointers are still in place
 	CSQC_Client_FreeArena();
-	s_cursormode.usecursor = false;
-	s_cursormode.cursorimage[0] = 0;
-	s_cursormode.scale = 0;
-	s_mousemove_x = s_mousemove_y = 0;
 	s_sens_scale = 1;
-	CSQC_Client_BufReset();
+	CSQC_Client_BufReset(&s_csqc.strpool);
 	CSQC_Client_DeltaReset();
 	CSQC_Client_ViewReset();
 	s_scene_rendered = false;
@@ -8614,6 +9241,7 @@ void CSQC_Client_Disconnect(void)
 	s_csqc.f_movetype = s_csqc.f_flags = s_csqc.f_gravity = s_csqc.f_pmove_flags = -1;
 	s_csqc.f_modelindex = s_csqc.f_skin = -1;
 	s_csqc.f_frame = s_csqc.f_effects = s_csqc.f_colormap = s_csqc.f_drawmask = -1;
+	s_csqc.f_frame1time = s_csqc.f_frame2time = -1;
 	s_csqc.f_think = s_csqc.f_nextthink = -1;
 	s_csqc.g_localentnum = -1;
 	s_csqc.in_timelength = s_csqc.in_angles = s_csqc.in_movevalues = -1;

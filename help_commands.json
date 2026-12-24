@@ -200,7 +200,8 @@
     "syntax": "\"locname\""
   },
   "addserver": {
-    "description": "Server Browser: This allows you to add a server to the UNBOUND source.\nThis can be used to quickly bookmark servers."
+    "description": "Adds a server to the temporary Unbound source and opens the server browser. The classic browser also opens its server card.",
+    "syntax": "<address>"
   },
   "alias": {
     "description": "Used to create a reference to a command or list of commands.\nWhen used without parameters, displays all current aliases.",
@@ -425,7 +426,9 @@
     "syntax": "<address>"
   },
   "connectbr": {
-    "description": "Connects to given server via fastest available path (ping-wise)."
+    "description": "Connects using the best route available to the server browser. Uses the current spectator setting.",
+    "remarks": "Refresh with sb_findroutes 1 to calculate routes. The browser can also use its saved routes. If no route is ready for the address, the client tries a direct connection.",
+    "syntax": "<address>"
   },
   "contrast": {
     "description": "Legacy alias for the cvar `gl_contrast`. Contrast multiplier applied to the rendered framebuffer (typical range 1 to 3). Prefer `gl_contrast` in new configs."
@@ -714,7 +717,8 @@
     "description": "Reloads all pack files in the current search path, rebuilding the VFS from scratch. Usage: `fs_restart [flags]`. With no argument (or 0), reloads all pack types (pak, pk3, pk4, doomwad, paklst). An optional numeric flags argument selects a subset of pack types to reload (bitmask: 2=pak, 4=pk3, 8=pk4, 16=doomwad, 32=paklst). If connected to a server, the client disconnects and reconnects automatically; in a local game, the game ends and its map is started again. Prints the resulting search path after reload (equivalent to fs_path)."
   },
   "fs_search": {
-    "description": "Search the filesystem cache by suffix."
+    "description": "Searches cached file paths for text anywhere in the name or path, ignoring case. Lists sources in lookup order and skips unreadable loose files. Each distinct path spelling appears once per match. [base] and [home] refer to the base and ezQuake home directories shown above the results. The selected source appears first, marked with a green asterisk. For images, skins, .link files and crosshairs/crosshair.txt the client first checks loose files in [home], the selected profile, [home]/<gamedir> and [base]/<gamedir>, in that order. Other files use the normal search order. For example, `fs_search stone` finds `textures/stonewall.tga`. Quote text containing spaces. Requires `fs_cache` to be enabled.",
+    "syntax": "<text>"
   },
   "fullinfo": {
     "description": "Used by QuakeSpy and Qlist to set setinfo variables.\n\nExample:\nfullinfo \"\\quote\\I am the only Lamer!\\\"",
@@ -1006,7 +1010,7 @@
     "description": "Prints list of evdev devices.\nIf the list is empty, you probably don't have access rights to /dev/input/eventX\nsudo chmod 644 /dev/input/event* should help you."
   },
   "in_restart": {
-    "description": "Restarts the input subsystem (mouse and keyboard handling). Shuts down the current SDL2 input state, reinitialises it, and reactivates the mouse if it was active before the restart. Useful after changing input-related settings that require a subsystem reinitialisation to take effect."
+    "description": "Restarts the input subsystem (mouse and keyboard handling). Shuts down the current SDL input state, reinitialises it, and reactivates the mouse if it was active before the restart. Useful after changing input-related settings that require a subsystem reinitialisation to take effect."
   },
   "inc": {
     "description": "Increments a variable by one or adds to it the optional second argument.\nThere are no 'add' or 'dec' commands because 'inc' can handle both addition and subtraction.\n\nExample:\ninc sensitivity -2\n - subtracts 2 from sensitivity."
@@ -1134,6 +1138,16 @@
   "match_save": {
     "description": "If you are using 'match_auto_record 1' then a temp demo will be recorded to c:\\quake\\ezquake\\temp\\_!_temp_!_.qwd each time a map starts.\nThis temp demo will be overwritten when the next match starts.\nIf you want to keep the temp demo, use the \"match_save\" command. This will move the demo to the same folder and filename that easyrecord would have used."
   },
+  "menu_cmd": {
+    "arguments": [
+      {
+        "description": "The text passed to the menu module.",
+        "name": "text"
+      }
+    ],
+    "description": "Passes the text to the GameCommand function of the loaded menu.dat.",
+    "syntax": "<text>"
+  },
   "menu_demos": {
     "description": "This command will display the demos menu."
   },
@@ -1157,6 +1171,9 @@
   },
   "menu_quickplay": {
     "description": "Opens the Quick Play page of the menu: servers with people playing, closest first."
+  },
+  "menu_restart": {
+    "description": "Unloads menu.dat and loads it again from the game directory, unless forceqmenu is set."
   },
   "menu_save": {
     "description": "This command will display the singleplayer save menu."
@@ -1270,7 +1287,9 @@
     "syntax": "<address>"
   },
   "observebr": {
-    "description": "Connects to given server as spectator via fastest available path (ping-wise)."
+    "description": "Connects as a spectator using the same best route as connectbr.",
+    "remarks": "Refresh with sb_findroutes 1 to calculate routes. The browser can also use its saved routes. If no route is ready for the address, the client tries a direct connection.",
+    "syntax": "<address>"
   },
   "observeqtv": {
     "description": "Connects to a QTV stream for the specified server IP, or for the currently viewed server if no argument is given. Usage: `observeqtv [ip]`. Looks up the server address in the cached QTV list and issues a `qtvplay <link>` command when a matching entry is found. Requires the QTV list cache to be ready (run `qtv_update` first if not); prints an error if the cache is still being rebuilt, or \"No QTV stream address found for ...\" if no matching entry is in the cache."
@@ -1522,10 +1541,10 @@
     "remarks": "Negative values can also be used for the desired angle."
   },
   "s_audiodevicelist": {
-    "description": "Lists all available audio playback and input devices as reported by SDL2. Prints two sections -- \"Playback devices\" and \"Input devices\" -- each with a numbered id and device name. Device id 0 in each section represents the system default. Use the playback id with s_audiodevice to select a specific output device without restarting."
+    "description": "Lists all available audio playback and input devices as reported by SDL. Prints two sections -- \"Playback devices\" and \"Input devices\" -- each with a numbered id and device name. Device id 0 in each section represents the system default. Use the playback id with s_audiodevice to select a specific output device without restarting."
   },
   "s_listdrivers": {
-    "description": "Lists the audio drivers compiled into the SDL2 library. Prints one driver name per line to the console. Useful for diagnosing which audio backends are available on the current system (e.g. pulseaudio, alsa, pipewire on Linux; wasapi, directsound on Windows)."
+    "description": "Lists the audio drivers compiled into the SDL library. Prints one driver name per line to the console. Useful for diagnosing which audio backends are available on the current system (e.g. pulseaudio, alsa, pipewire on Linux; wasapi, directsound on Windows)."
   },
   "s_restart": {
     "description": "Restarts the sound system. Shuts down the current audio session, reinitialises the audio driver, and reprecaches all sounds the server has already sent to the client. Use after changing audio settings (such as s_khz or s_desiredsamples) that require a full audio reset to take effect. The legacy alias snd_restart is equivalent."
@@ -1560,45 +1579,46 @@
     "remarks": "The source image is loaded from cl_spray_image_path. Images larger than the protocol limit are scaled down by the client before upload.",
     "syntax": "[image]"
   },
-  "sb_buildpingtree": {
-    "description": "Builds the ping tree used by the server browser to determine optimal routes to game servers via QW proxies. Runs a two-phase background process: Phase 1 initialises the tree and reads data from the server browser immediately; Phase 2 queries proxies for their ping data and runs Dijkstra's algorithm to compute shortest paths. Prints progress messages to the console. If a build is already in progress, prints \"Ping Tree is still being built...\" and returns without restarting."
+  "sb_cancel": {
+    "description": "Cancels pending source and server refreshes and route calculation. Clears the active routes."
   },
   "sb_pingsdump": {
-    "description": "Dumps a list of pairs (IP address, ping) into the console based on the current content of the Server Browser list."
+    "description": "Prints server addresses and their measured direct UDP ping in milliseconds."
   },
   "sb_proxygetpings": {
-    "description": "Queries a QW proxy server at the given IP address and prints the ping list it reports for all servers it knows about. Usage: `sb_proxygetpings <ip>`. Useful for diagnosing proxy-assisted ping measurements in the server browser. Output is written to the console and terminates with \"End of list.\""
+    "description": "Queries a QW proxy for the server pings it reports and prints them in the console.",
+    "syntax": "<address>"
   },
   "sb_refresh": {
-    "description": "Causes Server Browser refresh ping and status info for all servers."
+    "description": "Updates the selected sources and polls their servers. Use info to refresh status for the current or cached list, or supply a file to poll the addresses in that file.",
+    "remarks": "With info, a full refresh may be needed if no list is available. If sb_findroutes is enabled and routes are missing, info also pings the current servers to calculate routes.",
+    "syntax": "[info|file]"
   },
   "sb_sourceadd": {
-    "arguments": [
-      {
-        "description": "Name of the source",
-        "name": "name"
-      },
-      {
-        "description": "(IP) address of master server or filename of the server list file",
-        "name": "source"
-      },
-      {
-        "description": "\"master\" for master server or \"file\" for server list file",
-        "name": "type"
-      }
-    ],
-    "description": "Adds new server list source.",
-    "syntax": "<name> <source> <type>"
+    "description": "Adds a named file, HTTP list or UDP master to the source catalog. Once the catalog has been read, the command saves and selects the new source alongside the current selection. Earlier additions stay in memory and give precedence to definitions loaded from disk. Relative file names are read from ezquake/sb/ first, then from sb/ in the game search path. Absolute paths are used directly. If the type is omitted, HTTP and HTTPS URLs are treated as URL sources and other values as files.",
+    "syntax": "<name> <file|URL|address> [file|url|master]"
+  },
+  "sb_sourceedit": {
+    "description": "Adds or removes a numeric server address in a writable file source.",
+    "syntax": "<name> <add|remove> <numeric address>"
   },
   "sb_sourcemark": {
-    "description": "Marks \"source-name\" as selected server source list.",
+    "description": "Marks the named source as selected, keeping any other selections. Used when restoring the source selection from a config.",
     "syntax": "<source-name>"
   },
+  "sb_sourceselect": {
+    "description": "Selects only the named source.",
+    "syntax": "<name>"
+  },
   "sb_sourcesupdate": {
-    "description": "Reload server lists from all marked server sources."
+    "description": "Forces a reload of the selected source lists, including fresh master lists."
+  },
+  "sb_sourcetoggle": {
+    "description": "Toggles selection of the named source.",
+    "syntax": "<name>"
   },
   "sb_sourceunmarkall": {
-    "description": "Unmarks all servers sources."
+    "description": "Clears the source selection. Used when restoring the source selection from a config."
   },
   "score_difference": {
     "description": "HUD element which displays the frag difference between you (your team) and your enemy (enemy team)."
@@ -2118,7 +2138,7 @@
     "description": "Prints client version number and date into the console."
   },
   "vid_displaylist": {
-    "description": "Lists all SDL2 display outputs available to the system, printing each one as an index and display name (e.g. \"0: Generic PnP Monitor\"). Useful when configuring multi-monitor setups to identify the correct display index for vid_displayindex or similar cvars."
+    "description": "Lists all SDL display outputs available to the system, printing each one as an index and display name (e.g. \"0: Generic PnP Monitor\"). Useful when configuring multi-monitor setups to identify the correct display index for vid_displayindex or similar cvars."
   },
   "vid_framebuffer_palette": {
     "description": "Legacy alias for the cvar `vid_software_palette`. Set to 0 to leave `gl_gamma` unapplied and apply `gl_contrast` by drawing over the screen, 1 to apply both in post-processing. Prefer `vid_software_palette` in new configs."

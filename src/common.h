@@ -265,6 +265,8 @@ int FS_FOpenFile (const char *filename, FILE **file);
 int FS_FOpenPathFile (const char *filename, FILE **file);
 byte *FS_LoadGameHeapFile(const char *path, int *len);
 byte *FS_LoadGameConfig(const char *path, const char **search_path);
+// A game file the user installed: refused is set when only a map package has it.
+byte *FS_LoadInstalledGameFile(const char *path, int *len, qbool *refused);
 byte *FS_LoadGameHunkFile(const char *path, int *len);
 byte *FS_LoadGameTempFile(const char *path, int *len);
 byte *FS_LoadOSPathHeapFile(const char *path, int *len);
@@ -389,6 +391,7 @@ extern int	Print_current;
 #define     PR_IS_CHAT  8
 #define     PR_NONOTIFY 16
 #define     PR_NORESET  32        // Don't reset at the end of each Print() call
+#define     PR_LITERAL  64        // Preserve color codes in literal text
 
 //============================================================================
 

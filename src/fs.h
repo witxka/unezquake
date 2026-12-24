@@ -64,7 +64,8 @@ typedef struct vfsfile_s {
 typedef enum {
 	FS_NONE_OS, // Open a loose file at the given OS path.
 	FS_GAME_OS, // Open a loose file in userdir, home/<gamedir>, or basedir/<gamedir>.
-	FS_GAME     // Read from mounted directories and packs. Writes use FS_GAME_OS.
+	FS_GAME,    // Read from mounted directories and packs. Writes use FS_GAME_OS.
+	FS_GAME_OVERRIDE, // Read a loose home, profile or game override before FS_GAME.
 } relativeto_t;
 
 // mostly analogs for stdio functions
@@ -87,6 +88,7 @@ qbool			VFS_COPYPROTECTED(struct vfsfile_s *vf);
 vfsfile_t *FS_OpenVFS(const char *filename, char *mode,relativeto_t relativeto);
 qbool FS_FormatOSPath(char *out, size_t size, const char *format, ...);
 vfsfile_t *FS_OpenGameConfig(const char *path, const char **search_path);
+vfsfile_t *FS_OpenInstalledGameFile(const char *path, const char **search_path, qbool *refused);
 
 // TCP VFS file
 vfsfile_t *FS_OpenTCP(char *name);
@@ -195,8 +197,17 @@ int FS_ZipGetNextFile (unzFile zip_file, sys_dirent *ent);
 
 qbool FS_UnsafeFilename(const char* name);
 qbool FS_HasAmbiguousWindowsPath(const char* name);
+qbool FS_IsSafeRelativePath(const char *path);
 #ifndef SERVERONLY
 void FS_SaveGameDirectory(char* buffer, int buffer_size);
+#endif
+
+#ifndef SERVERONLY
+extern cvar_t mod_loadmappackages;
+void FS_MapPackage_Mount(const char *bspname);
+qbool FS_MapPackage_Unmount(void);
+qbool FS_FileInMapPackage(const char *filename);
+qbool FS_MapPackage_IsHandle(const void *handle);
 #endif
 
 #endif // __FS_H__

@@ -40,6 +40,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "fonts.h"
 #include "rulesets.h"
 #include "menu.h"
+#include "sb_backend.h"
 
 #define     MINIMUM_CONBUFSIZE     (1 << 15)
 #define     DEFAULT_CONBUFSIZE     (1 << 16)
@@ -245,6 +246,8 @@ void Con_ToggleConsole_f (void) {
 		if (!SCR_NEED_CONSOLE_BACKGROUND)
 			key_dest = key_dest_beforecon;
 	} else {
+		if (key_dest == key_menu && m_state == m_multiplayer)
+			SB_BackendCancelAdd();
 		key_dest_beforecon = key_dest;
 		key_dest = key_console;
 
@@ -568,6 +571,7 @@ void Con_SafePrintf (char *fmt, ...)
 //Handles cursor positioning, line wrapping, etc
 void Con_PrintW(wchar *txt)
 {
+	const qbool literal = (Print_flags[Print_current] & PR_LITERAL) != 0;
 	int y, c, l, d, mask, color = COLOR_WHITE, r, g, b, idx;
 	wchar *s;
 	static int cr;
@@ -599,7 +603,7 @@ void Con_PrintW(wchar *txt)
 	if (!con_initialized || con_suppress)
 		goto zomfg;
 
-	if (txt[0] == 1 || txt[0] == 2) {
+	if (!literal && (txt[0] == 1 || txt[0] == 2)) {
 		mask = 128;		// go to colored text
 		txt++;
 	}
@@ -609,7 +613,7 @@ void Con_PrintW(wchar *txt)
 
 	while ((c = *txt)) {
 		// get color modificator if any
-		if (*txt == '&') {
+		if (!literal && *txt == '&') {
 			if (txt[1] == 'c' && txt[2] && txt[3] && txt[4]) {
 				r = HexToInt(txt[2]);
 				g = HexToInt(txt[3]);
@@ -630,7 +634,7 @@ void Con_PrintW(wchar *txt)
 		// count word length
 		for (s = txt, l = 0; s[0] && l < con_linewidth;) {
 			// skip color, not count in word length
-			if (*s == '&') {
+			if (!literal && *s == '&') {
 				if (s[1] == 'c' && s[2] && s[3] && s[4]) {
 					r = HexToInt(s[2]);
 					g = HexToInt(s[3]);
@@ -769,6 +773,7 @@ static qbool Con_NotifyMessageLine(float posX, float posY, float width, float he
 		wchar temp[MAXCMDLINE + 1];
 		wchar* s;
 		qbool display_cursor;
+		const float rightEdge = posX + width;
 
 		clearnotify = 0;
 		scr_copytop = 1;
@@ -804,22 +809,22 @@ static qbool Con_NotifyMessageLine(float posX, float posY, float width, float he
 
 		// prestep if horizontally scrolling
 		if (!proportional) {
-			if (chat_linepos * 8 * scale + posX >= width) {
-				s += (int)((1 + chat_linepos)) + (int)((posX - width) / (8 * scale));
+			if (chat_linepos * 8 * scale + posX >= rightEdge) {
+				s += (int)((1 + chat_linepos)) + (int)((posX - rightEdge) / (8 * scale));
 			}
 		}
 		else {
 			// measure full string, cut off characters until string fits
 			float length = Draw_StringLengthW(s, chat_linepos, scale, proportional);
 
-			while (*s && length >= 0 && length >= width - posX) {
+			while (*s && length >= 0 && length >= rightEdge - posX) {
 				length -= FontCharacterWidthWide(*s, scale, proportional);
 				++s;
 			}
 		}
 
 		x = 0;
-		while (s[x] && posX < width) {
+		while (s[x] && posX < rightEdge) {
 			float char_width = Draw_CharacterWSP(posX, posY + bound(0, con_shift.value, 8), s[x], scale, proportional);
 
 			if (display_cursor && x == chat_linepos) {
@@ -877,17 +882,16 @@ void SCR_DrawNotify(int posX, int posY, float scale, int notifyTime, int notifyL
 			clearnotify = 0;
 			scr_copytop = 1;
 
-			int printed = 0;
-			int last = idx + con_linewidth - 1;
-			while (last > idx && (con.text + last)[0] == 32) {
-				--last;
+			int end = idx + con_linewidth;
+			while (end > idx && con.text[end - 1] == ' ') {
+				--end;
 			}
 
-			while (last > idx) {
-				printed = Draw_ConsoleString(posX, v + posY, con.text + idx, con.clr + idx, min(notifyCols, last - idx + 1), 0, scale, proportional);
+			while (idx < end) {
+				int printed = Draw_ConsoleString(posX, v + posY, con.text + idx, con.clr + idx, min(notifyCols, end - idx), 0, scale, proportional);
 				idx += printed;
 				v += (8 * scale);
-				if (printed == 0 || con.text[idx] == 0 || con.text[idx] == 0x80) {
+				if (printed == 0 || idx >= end || con.text[idx] == 0 || con.text[idx] == 0x80) {
 					break;
 				}
 			}

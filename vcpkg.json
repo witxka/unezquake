@@ -15,6 +15,7 @@
     "client": {
       "description": "Dependencies for the graphical client",
       "dependencies": [
+        { "name": "c-ares", "default-features": false },
         { "name": "expat", "default-features": false },
         { "name": "jansson", "default-features": false },
         { "name": "libpng", "default-features": false },
@@ -22,8 +23,8 @@
         { "name": "freetype", "default-features": false, "features": ["zlib"] },
         { "name": "libsndfile", "default-features": false, "features": ["external-libs"] },
         { "name": "alsa", "default-features": false, "platform": "linux" },
-        { "name": "sdl2", "default-features": false, "platform": "windows, osx" },
-        { "name": "sdl2", "default-features": false, "features": ["wayland", "x11", "alsa"], "platform": "linux" }
+        { "name": "sdl3", "default-features": false, "platform": "windows, osx" },
+        { "name": "sdl3", "default-features": false, "features": ["alsa", "pipewire", "udev", "wayland", "x11"], "platform": "linux" }
       ]
     },
     "speex": {

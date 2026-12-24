@@ -853,66 +853,29 @@ qbool FindBestNick (const char *nick, int flags, char *result, size_t result_len
 
 /********************************** Clipboard ****************************************/
 
-#ifndef _WIN32
-#define CLIPBOARDSIZE 1024
-static char clipboard[CLIPBOARDSIZE] = "\0";    // for clipboard implementation
-#endif
 // copies given text to clipboard
 void CopyToClipboard(const char *text)
 {
-#ifdef _WIN32
-	if (OpenClipboard(NULL))
-	{
-		LPTSTR  lptstrCopy;
-		HGLOBAL hglbCopy;
-
-		EmptyClipboard();
-		hglbCopy = GlobalAlloc(GMEM_DDESHARE, strlen(text)+1);
-		lptstrCopy = GlobalLock(hglbCopy);
-		strcpy((char *)lptstrCopy, text);
-		GlobalUnlock(hglbCopy);
-		SetClipboardData(CF_TEXT, hglbCopy);
-
-		CloseClipboard();
-	}
-#else
-	strlcpy (clipboard, text, CLIPBOARDSIZE);
 	Sys_CopyToClipboard(text);
-#endif
 }
 
 // reads from clipboard
 char *ReadFromClipboard(void)
 {
-#ifdef _WIN32
 	static char clipbuf[1024];
-	int     i;
-	HANDLE  th;
-	char    *clipText;
+	char *text = SDL_GetClipboardText();
+	size_t i;
 
-	clipbuf[0] = 0;
+	strlcpy(clipbuf, text ? text : "", sizeof(clipbuf));
+	SDL_free(text);
 
-	if (OpenClipboard(NULL))
-	{
-		th = GetClipboardData(CF_TEXT);
-		if (th)
-		{
-			clipText = GlobalLock(th);
-			if (clipText)
-			{
-				strlcpy(clipbuf, clipText, sizeof (clipbuf));
-				for (i=0; i < strlen(clipbuf); i++)
-					if (clipbuf[i]=='\n' || clipbuf[i]=='\t' || clipbuf[i]=='\b')
-						clipbuf[i] = ' ';
-			}
-			GlobalUnlock(th);
+	for (i = 0; clipbuf[i]; i++) {
+		if (clipbuf[i] == '\n' || clipbuf[i] == '\t' || clipbuf[i] == '\b') {
+			clipbuf[i] = ' ';
 		}
-		CloseClipboard();
 	}
+
 	return clipbuf;
-#else
-	return clipboard;
-#endif
 }
 
 
@@ -1058,15 +1021,10 @@ int funcmp(const char *s1, const char *s2)
 
 void FunToSort(char *text)
 {
-	char *tmp;
-	char *s, *d;
+	char *next;
 	unsigned char c;
-	tmp = (char *)Q_malloc(strlen(text) + 1);
 
-	s = text;
-	d = tmp;
-
-	while ((c = (unsigned char)(*s++)) != 0) {
+	for (next = text; (c = (unsigned char)*next) != 0; ++next) {
 		if (c >= 18  &&  c <= 27)
 			c += 30;
 		else if (c >= 146  &&  c <= 155)
@@ -1143,12 +1101,8 @@ void FunToSort(char *text)
 			}
 		}
 
-		*d++ = c;
+		*next = c;
 	}
-	*d = 0;
-
-	strcpy(text, tmp);
-	Q_free(tmp);
 }
 
 #ifdef UNUSED_CODE
@@ -1440,7 +1394,7 @@ float f_rnd( float from, float to )
 	if ( from >= to )
 		return from;
 
-	r = from + (to - from) * ((float)rand() / RAND_MAX);
+	r = from + (to - from) * ((float)rand() / (float)RAND_MAX);
 
 	return bound(from, r, to);
 }
@@ -1452,7 +1406,7 @@ int i_rnd( int from, int to )
 	if ( from >= to )
 		return from;
 
-	r = (int)(from + (1.0 + to - from) * ((float)rand() / RAND_MAX));
+	r = (int)(from + (1.0 + to - from) * ((float)rand() / (float)RAND_MAX));
 
 	return bound(from, r, to);
 }

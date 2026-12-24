@@ -52,7 +52,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #ifndef SERVERONLY
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #endif
 #include <dlfcn.h>
 
@@ -171,6 +171,30 @@ Sys_remove
 int Sys_remove(char *path)
 {
 	return unlink(path);
+}
+
+FILE *Sys_FOpenRegular(const char *path)
+{
+	FILE *file = NULL;
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0) {
+		return NULL;
+	}
+	if (fstat(fd, &st) == 0) {
+		if (S_ISREG(st.st_mode))
+			file = fdopen(fd, "rb");
+		else
+			errno = EINVAL;
+	}
+	if (!file) {
+		int error = errno;
+
+		close(fd);
+		errno = error;
+	}
+	return file;
 }
 
 FILE *Sys_FOpenExclusive(const char *path)
@@ -613,6 +637,19 @@ void _splitpath(const char *path, char *drive, char *dir, char *file, char *ext)
     }
 }
 
+qbool Sys_AbsolutePath(const char *path, char *absolute, size_t size)
+{
+	char cwd[MAX_OSPATH];
+
+	if (!*path) {
+		return false;
+	}
+	if (*path == '/') {
+		return strlcpy(absolute, path, size) < size;
+	}
+	return Sys_getcwd(cwd, sizeof(cwd)) && FS_FormatOSPath(absolute, size, "%s/%s", cwd, path);
+}
+
 // full path
 char *Sys_fullpath(char *absPath, const char *relPath, int maxLength)
 {
@@ -634,6 +671,7 @@ char *Sys_fullpath(char *absPath, const char *relPath, int maxLength)
 int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void *), void *parm)
 {
 	DIR *dir, *dir2;
+	int result = true;
 	char apath[MAX_OSPATH];
 	char file[MAX_OSPATH];
 	char truepath[MAX_OSPATH];
@@ -670,14 +708,22 @@ int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void 
 	dir = opendir(truepath);
 	if (!dir)
 	{
+		// Missing optional roots have no files. An unreadable root may
+		// still allow opening a file by name.
+		result = errno == ENOENT || errno == ENOTDIR ? true : SYS_ENUM_INCOMPLETE;
 		Com_DPrintf("Failed to open dir %s\n", truepath);
-		return true;
+		return result;
 	}
 	do
 	{
+		errno = 0;
 		ent = readdir(dir);
-		if (!ent)
+		if (!ent) {
+			if (errno) {
+				result = SYS_ENUM_INCOMPLETE;
+			}
 			break;
+		}
 		if (*ent->d_name != '.')
 			if (wildcmp(match, ent->d_name))
 			{
@@ -692,6 +738,9 @@ int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void 
 				}
 				else
 				{
+					if (errno != ENOENT && errno != ENOTDIR) {
+						result = SYS_ENUM_INCOMPLETE;
+					}
 					snprintf(file, sizeof(file), "%s%s", apath, ent->d_name);
 					//printf("file = %s\n", file);
 				}
@@ -705,7 +754,7 @@ int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void 
 	} while(1);
 	closedir(dir);
 
-	return true;
+	return result;
 }
 
 /*************************** INTER PROCESS CALLS *****************************/

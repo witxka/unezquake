@@ -26,9 +26,9 @@
 //=================================
 // Quake filesystem
 //=================================
-extern hashtable_t *filesystemhash;
-extern int fs_hash_dups;		
-extern int fs_hash_files;		
+// The index copies the name and borrows the VFS lookup handle.
+void FS_IndexFile(char *name, void *lookup);
+void FS_IndexIncomplete(void);
 
 typedef struct {
 	struct searchpath_s *search;
@@ -62,6 +62,8 @@ typedef struct searchpath_s
 	void *handle;
 	struct searchpath_s *next;
 } searchpath_t;
+
+extern searchpath_t *fs_searchpaths;
 
 
 //=================================
@@ -98,6 +100,10 @@ extern searchpathfuncs_t packfilefuncs;
 //===========================
 #ifdef WITH_ZIP
 extern searchpathfuncs_t zipfilefuncs;
+void *FSZIP_LoadFromVFS(vfsfile_t *file, const char *desc, qbool (*accept)(const char *name, unsigned long size));
+// Rebuilds the entry table in place. The caller must unlink the archive and
+// flush its filesystem index first. Open VFS streams remain valid.
+qbool FSZIP_RefreshFilter(void *handle, qbool (*accept)(const char *name, unsigned long size));
 #endif // WITH_ZIP
 
 //=============================
@@ -149,6 +155,7 @@ typedef enum
 void FS_FlushFSHash(void);
 int FS_FLocateFile(const char *filename, FSLF_ReturnType_e returntype, flocation_t *loc);
 qbool FS_FileInGameDir(const char *filename);
+vfsfile_t *FS_OpenGameOverride(const char *filename, qbool *in_gamedir);
 qbool FS_GameDirFromGameParm(void);
 
 #endif /* __VFS_H__ */

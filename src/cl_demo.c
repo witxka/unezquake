@@ -41,6 +41,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_trace.h"
 #include "r_part_script.h"
 #include "sha3.h"
+#include "menuqc.h"
 #ifndef CLIENTONLY
 #include "server.h"
 #endif
@@ -531,6 +532,25 @@ static int CL_WriteSoundListChunk(sizebuf_t *buf, int cursor)
 	return next;
 }
 
+static qbool CL_WriteDemoSpawnDelta(sizebuf_t *buf, int command, entity_state_t *state)
+{
+	entity_state_t from = { 0 };
+	int start = buf->cursize;
+
+	if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)) {
+		return false;
+	}
+
+	MSG_WriteByte(buf, command);
+	MSG_WriteDeltaEntity(&from, state, buf, true, cls.fteprotocolextensions, cls.mvdprotocolextensions1);
+	// Missing extensions can make the encoder skip the entity. Undo the command too.
+	if (buf->cursize == start + 1) {
+		buf->cursize = start;
+		return false;
+	}
+	return true;
+}
+
 static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int modelindex, int index)
 {
 	int j;
@@ -551,11 +571,9 @@ static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int mo
 	extended |= ent->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
 		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
 #endif
+	extended |= ent->alpha != 0;
 	if (extended) {
-		entity_state_t from = { 0 }, to = { 0 };
-		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
-			|| (modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
-			return;
+		entity_state_t to = { 0 };
 		to.number = 1;
 		to.modelindex = modelindex;
 		to.frame = ent->frame;
@@ -563,11 +581,13 @@ static void CL_WriteDemoStaticEntity(sizebuf_t *buf, const entity_t *ent, int mo
 #ifdef FTE_PEXT_SCALE
 		to.scale = bound(0, ent->scale * 16, 255);
 #endif
+		// Invert CL_ParseStatic's conversion from the legacy transparency byte.
+		to.trans = Q_rint(ent->alpha * 254.0f);
 		VectorCopy(ent->origin, to.origin);
 		VectorCopy(ent->angles, to.angles);
-		MSG_WriteByte(buf, svc_fte_spawnstatic2);
-		MSG_WriteDeltaEntity(&from, &to, buf, true, cls.fteprotocolextensions, cls.mvdprotocolextensions1);
-		return;
+		if (CL_WriteDemoSpawnDelta(buf, svc_fte_spawnstatic2, &to) || modelindex > 255) {
+			return;
+		}
 	}
 
 	MSG_WriteByte(buf, svc_spawnstatic);
@@ -603,18 +623,17 @@ static void CL_WriteDemoBaseline(sizebuf_t *buf, int entity, const entity_state_
 	extended |= state->scale && (cls.fteprotocolextensions & FTE_PEXT_SCALE)
 		&& (cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2);
 #endif
+	// Packet entities can inherit transparency from the baseline without sending it again.
+	extended |= state->trans != 0;
 	if (extended) {
-		entity_state_t from = { 0 }, to;
-		if (!entity)
+		entity_state_t to = *state;
+		if (!entity) {
 			return;
-		if (!(cls.fteprotocolextensions & FTE_PEXT_SPAWNSTATIC2)
-			|| (state->modelindex > 255 && !(cls.fteprotocolextensions & FTE_PEXT_MODELDBL)))
-			return;
-		to = *state;
+		}
 		to.number = entity;
-		MSG_WriteByte(buf, svc_fte_spawnbaseline2);
-		MSG_WriteDeltaEntity(&from, &to, buf, true, cls.fteprotocolextensions, cls.mvdprotocolextensions1);
-		return;
+		if (CL_WriteDemoSpawnDelta(buf, svc_fte_spawnbaseline2, &to) || state->modelindex > 255) {
+			return;
+		}
 	}
 
 	MSG_WriteByte(buf, svc_spawnbaseline);
@@ -1112,8 +1131,29 @@ static void CL_WriteRecordMVDStatsMessage (sizebuf_t *msg, int client)
 	CL_MVD_DemoWrite (msg->data, msg->cursize);
 }
 
+static qbool CL_BuildMVDPacketEntities(sizebuf_t *msg)
+{
+	const packet_entities_t *packet = &cl.frames[cls.netchan.incoming_sequence & UPDATE_MASK].packet_entities;
+	int i;
+
+	MSG_WriteByte(msg, svc_packetentities);
+	for (i = 0; i < packet->num_entities; ++i) {
+		// The encoder can revert a skipped entity to its baseline. Keep the playback frame intact.
+		entity_state_t state = packet->entities[i];
+		int start = msg->cursize;
+
+		MSG_WriteDeltaEntity(&cl_entities[state.number].baseline, &state, msg, true,
+			cls.fteprotocolextensions, cls.mvdprotocolextensions1);
+		if (msg->cursize == start || msg->cursize + 2 > MAX_MVD_SIZE) {
+			return false;
+		}
+	}
+	MSG_WriteShort(msg, 0);
+	return true;
+}
+
 // TODO: Split this up?
-void CL_WriteMVDStartupData(void)
+static void CL_WriteMVDStartupData(sizebuf_t *entities)
 {
 	sizebuf_t	buf;
 	unsigned char buf_data[MAX_MSGLEN * 4];
@@ -1309,9 +1349,8 @@ void CL_WriteMVDStartupData(void)
 	{
 		es = &cl_entities[i].baseline;
 
-		//
-		// If the entity state isn't blank write it to the buffer.
-		//
+		// CL_ClearState sets the entity number even for unused baselines.
+		blankes.number = es->number;
 		if ((cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) ? CL_RD_Baseline(i) != NULL : memcmp(es, &blankes, sizeof(blankes)) != 0)
 		{
 			CL_WriteDemoBaseline(&buf, i, es);
@@ -1537,29 +1576,7 @@ void CL_WriteMVDStartupData(void)
 		CL_WriteRDCurrentState(true, 0);
 	}
 	else {
-		int ent_index, ent_total;
-		entity_state_t *ent_state;
-
-		// Write the ID byte for a delta entity operation to the demo.
-		MSG_WriteByte (&buf, svc_packetentities);
-
-		// Get the entities list from the frame.
-		ent_state = cl.frames[cls.netchan.incoming_sequence & UPDATE_MASK].packet_entities.entities;
-		ent_total = cl.frames[cls.netchan.incoming_sequence & UPDATE_MASK].packet_entities.num_entities;
-
-		// Write all the entity changes since last packet entity message.
-		for (ent_index = 0; ent_index < ent_total; ent_index++, ent_state++) {
-			MSG_WriteDeltaEntity(&cl_entities[ent_state->number].baseline, ent_state, &buf, true, cls.fteprotocolextensions, cls.mvdprotocolextensions1);
-		}
-
-		// End of packetentities.
-		MSG_WriteShort (&buf, 0);
-	}
-
-	if (buf.cursize)
-	{
-		CL_WriteRecordMVDMessage (&buf);
-		SZ_Clear (&buf);
+		CL_WriteRecordMVDMessage(entities);
 	}
 
 	// Get the client to check and download skins
@@ -1568,6 +1585,23 @@ void CL_WriteMVDStartupData(void)
 	MSG_WriteString (&buf, "skins\n");
 
 	CL_WriteRecordMVDMessage (&buf);
+
+	// In MVD, dem_read inherits the last explicit recipient. If the first
+	// copied record is dem_read, it would inherit dem_all from "skins" above.
+	// Write an empty record to restore the recipient from the source stream.
+	if (cls.mvdplayback && (cls.lasttype == dem_single || cls.lasttype == dem_stats || cls.lasttype == dem_multiple)) {
+		SZ_Clear(&buf);
+		MSG_WriteByte(&buf, 0); // No elapsed time.
+		if (cls.lasttype == dem_multiple) {
+			MSG_WriteByte(&buf, dem_multiple);
+			MSG_WriteLong(&buf, cls.lastto);
+		}
+		else {
+			MSG_WriteByte(&buf, cls.lasttype | (cls.lastto << 3));
+		}
+		MSG_WriteLong(&buf, 0); // No payload.
+		CL_MVD_DemoWrite(buf.data, buf.cursize);
+	}
 }
 
 // ==============
@@ -1637,9 +1671,21 @@ void CL_RecordMvd_f(void)
 		// Start recording to the specified demo name.
 		//
 		{
+			byte data[MSG_BUF_SIZE];
+			sizebuf_t entities;
+
 			if (cls.state != ca_active && cls.state != ca_disconnected)
 			{
 				Com_Printf ("Cannot record whilst connecting\n");
+				return;
+			}
+
+			// Check the full snapshot before stopping a recording or truncating the output file.
+			// MSG_BUF_SIZE leaves room for the encoder's space check beyond MAX_MVD_SIZE.
+			SZ_Init(&entities, data, sizeof(data));
+			if (cls.state == ca_active && !(cls.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS)
+				&& !CL_BuildMVDPacketEntities(&entities)) {
+				Com_Printf("Cannot record MVD: entity snapshot does not fit in one message\n");
 				return;
 			}
 
@@ -1677,7 +1723,7 @@ void CL_RecordMvd_f(void)
 
 			// If we're active, write startup data right away.
 			if (cls.state == ca_active)
-				CL_WriteMVDStartupData();
+				CL_WriteMVDStartupData(&entities);
 
 			Com_Printf ("Recording to %s\n", nameext);
 			break;
@@ -2047,6 +2093,7 @@ static qbool CL_DemoShouldWeReadNextMessage(double demotime)
 			cls.td_starttime = Sys_DoubleTime();
 			cls.td_startframe = cls.framecount;
 			R_TraceAPI("[timedemo] first-frame");
+			MenuQC_Close(true);
 			key_dest = key_game;
 		}
 
@@ -3300,7 +3347,12 @@ static void PlayQWZDemo(const char* name)
 	char* initialName = NULL;
 	memset(tempqwz_name, 0, sizeof(tempqwz_name));
 	if (playbackfile) {
-		COM_WriteToUniqueTempFileVFS(qwz_name, sizeof(qwz_name), ".qwz", playbackfile);
+		if (!COM_WriteToUniqueTempFileVFS(qwz_name, sizeof(qwz_name), ".qwz", playbackfile)) {
+			Com_Printf("Error: Couldn't write %s to a temporary file\n", COM_SkipPath(name));
+			VFS_CLOSE(playbackfile);
+			playbackfile = NULL;
+			return;
+		}
 
 		// Store the temporary path here so we can delete it when decompression is finished
 		strlcpy(tempqwz_name, qwz_name, sizeof(tempqwz_name));
@@ -3390,9 +3442,16 @@ static qbool CL_UnpackAndOpenDemo(char *play_path, char* unpacked_path, int unpa
 	//
 	if (!strcmp(COM_FileExtension(play_path), "gz"))
 	{
-		// Unpack to memory and open file
+		// Find the file on disk as a plain demo is found, then unpack it to memory
 		size_t unpacked_length;
-		void* unpacked_bytes = FS_GZipUnpackToMemory(play_path, &unpacked_length);
+		void* unpacked_bytes = NULL;
+		char* packed_path;
+		vfsfile_t* packed_file = CL_Open_Demo_File(play_path, true, &packed_path);
+
+		if (packed_file) {
+			VFS_CLOSE(packed_file);
+			unpacked_bytes = FS_GZipUnpackToMemory(packed_path, &unpacked_length);
+		}
 
 		if (unpacked_bytes) {
 			playbackfile = FSMMAP_OpenVFS(unpacked_bytes, unpacked_length);
@@ -4141,6 +4200,19 @@ static vfsfile_t* CL_Open_Demo_File(const char* name, qbool searchpaks, char** f
 	{
 		snprintf(fullname, MAX_OSPATH, "%s/%s", com_basedir, name + 3);
 		file = FS_OpenVFS(fullname, "rb", FS_NONE_OS);
+	}
+	else if (searchpaks && fullPath)
+	{
+		// Only a file on disk has a path to report, so the search path is searched without its packs.
+		searchpath_t *search;
+		flocation_t loc;
+
+		for (search = fs_searchpaths; search && !file; search = search->next) {
+			if (search->funcs == &osfilefuncs && search->funcs->FindFile(search->handle, &loc, name, NULL) &&
+				FS_FormatOSPath(fullname, sizeof(fullname), "%s/%s", (char *)search->handle, loc.rawname)) {
+				file = FS_OpenVFS(fullname, "rb", FS_NONE_OS);
+			}
+		}
 	}
 	else if (searchpaks)
 	{

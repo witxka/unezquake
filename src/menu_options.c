@@ -172,6 +172,7 @@ const char* amf_tracker_frags_enum[] = {"off", "related", "all" };
 
 // keep in sync with menu_fonts[] in menu_imgui.cpp
 const char* menu_font_enum[] = { "unezQuake", "Oxanium", "Orbitron", "Rajdhani", "Chakra Petch", "Exo 2", "Saira", "Titillium Web", "Russo One", "Share Tech Mono" };
+const char* menu_source_enum[] = { "External (menu.dat)", "Built-in" };
 const char* mvdautohud_enum[] = { "off", "simple", "customizable" };
 const char* mvdautotrack_enum[] = { "off", "auto", "custom", "multitrack", "simple" };
 const char* funcharsmode_enum[] = { "ctrl+key", "ctrl+y" };
@@ -199,7 +200,7 @@ extern cvar_t mvd_autotrack, mvd_moreinfo, mvd_status, cl_weaponpreselect, cl_we
 	scr_sshot_dir, log_dir, cl_nolerp, cl_confirmquit, log_readable, ignore_flood, ignore_flood_duration, con_timestamps, scr_consize, scr_conspeed, cl_chatmode, cl_chasecam,
 	enemyforceskins, teamforceskins, vid_vsync_lag_fix, cl_sayfilter_coloredtext, cl_sayfilter_sendboth,
 	mvd_autotrack_lockteam, qtv_adjustbuffer, cl_earlypackets, cl_useimagesinfraglog, con_completion_format, menu_ingame, sys_inactivesound,
-	menu_classic, cl_sessions, menu_news, menu_logo, menu_font
+	menu_classic, cl_sessions, menu_news, menu_logo, menu_font, forceqmenu
 ;
 
 #ifdef _WIN32
@@ -246,10 +247,6 @@ const char* s_khz_enum[] = {
 	,"48 kHz", "48"
 #endif
 };
-const char* s_desired_samples_enum[] = {
-	"(default)", "0", "128", "128", "256", "256", "512", "512", "1024", "1024"
-};
-
 const char* cl_nolerp_enum[] = {"on", "off"};
 const char *mediaroot_enum[] = { "relative to exe", "relative to home", "full path" };
 const char *teamforceskins_enum[] = { "off", "use player's name", "use player's userid", "set t1, t2, t3, ..." };
@@ -323,6 +320,11 @@ const char* in_raw_enum[] = { "off", "on" };
 const char* in_m_os_parameters_enum[] = { "off", "Keep accel settings", "Keep speed settings", "Keep all settings" };
 
 void Menu_Input_Restart(void) { Cbuf_AddText("in_restart\n"); }
+
+static void Menu_Options_RestartMenu(void)
+{
+	Cbuf_AddText("menu_restart\n");
+}
 
 settings_page settbinds;
 
@@ -494,13 +496,12 @@ menu_system_settings_t mss_previous;
 // will apply given video settings
 static void ApplyVideoSettings(const menu_system_settings_t *s)
 {
-	const SDL_DisplayMode *current;
+	int width, height, refresh_rate;
 
-	current = VID_GetDisplayMode(s->res);
-	if (current != NULL) {
-		Cvar_SetValue(&vid_width, current->w);
-		Cvar_SetValue(&vid_height, current->h);
-		Cvar_SetValue(&r_displayRefresh, current->refresh_rate);
+	if (VID_GetModeInfo(s->res, &width, &height, &refresh_rate)) {
+		Cvar_SetValue(&vid_width, width);
+		Cvar_SetValue(&vid_height, height);
+		Cvar_SetValue(&r_displayRefresh, refresh_rate);
 	}
 
 	Cvar_SetValue(&r_colorbits, s->bpp);
@@ -550,11 +551,9 @@ const char* BitDepthRead(void)
 const char* ResolutionRead(void)
 {
 	static char buf[64];
-	const SDL_DisplayMode *mode;
-	int refresh_rate;
+	int width, height, refresh_rate;
 
-	mode = VID_GetDisplayMode(mss_selected.res);
-	if (mode == NULL) {
+	if (!VID_GetModeInfo(mss_selected.res, &width, &height, &refresh_rate)) {
 		// Desktop and custom window sizes may not appear in the display-mode list.
 		refresh_rate = VID_GetCurrentRefreshRate();
 		if (refresh_rate > 0) {
@@ -566,7 +565,7 @@ const char* ResolutionRead(void)
 		return buf;
 	}
 
-	snprintf(buf, sizeof(buf), "%dx%d@%dHz", mode->w, mode->h, mode->refresh_rate);
+	snprintf(buf, sizeof(buf), "%dx%d@%dHz", width, height, refresh_rate);
 		
 	return buf;
 }
@@ -1280,6 +1279,9 @@ setting settmisc_arr[] = {
 
 	//Menus
 	ADDSET_SEPARATOR("Menus"),
+	ADDSET_NAMED	("Menu Source", forceqmenu, menu_source_enum),
+	ADDSET_ACTION	("Apply Menu Source", Menu_Options_RestartMenu,
+		"Applies the menu source. External menus require an installed menu.dat; a missing or failed module uses the built-in menus."),
 	ADDSET_BOOL		("Classic Menus", menu_classic),
 	ADDSET_BOOL		("What's New Card", menu_news),
 	ADDSET_BOOL		("Logo Image", menu_logo),
@@ -1379,7 +1381,6 @@ setting settsystem_arr[] = {
 	ADDSET_BOOL		("Sounds When Minimized", sys_inactivesound),
 	ADDSET_BASIC_SECTION(),
 	ADDSET_ENUM 	("Quality", s_khz, s_khz_enum),
-	ADDSET_ENUM 	("Buffer size", s_desiredsamples, s_desired_samples_enum),
 
 	//Connection
 	ADDSET_SEPARATOR("Connection"),

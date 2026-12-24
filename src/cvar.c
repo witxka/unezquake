@@ -33,6 +33,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "utils.h"
 #include "parser.h"
 #include "r_renderer.h"
+#include "menuqc.h"
 
 static void Cvar_ApplyLatchedUpdate(cvar_t* var);
 
@@ -275,6 +276,9 @@ void Cvar_SetEx(cvar_t *var, char *value, qbool ignore_callback)
 	if ((var->flags & CVAR_RELOAD_GFX) && host_everything_loaded && !same_value) {
 		VID_ReloadCvarChanged(var);
 	}
+	if (!same_value) {
+		MenuQC_CvarChanged(var);
+	}
 #endif
 #if defined(FTE_PEXT_CSQC) && !defined(SERVERONLY)
 	CSQC_Client_CvarChanged(var);
@@ -467,6 +471,7 @@ void Cvar_Register(cvar_t *var)
 	if (var->flags & CVAR_USERINFO) {
 		CL_UserinfoChanged(var->name, var->string);
 	}
+	MenuQC_CvarChanged(var);
 #ifdef FTE_PEXT_CSQC
 	CSQC_Client_CvarChanged(var);
 #endif
@@ -485,6 +490,7 @@ static void Cvar_ApplyLatchedUpdate(cvar_t* var)
 		var->integer = Q_atoi(var->string);
 		StringToRGB_W(var->string, var->color);
 		var->modified = true;
+		MenuQC_CvarChanged(var);
 #ifdef FTE_PEXT_CSQC
 		CSQC_Client_CvarChanged(var);
 #endif
@@ -776,6 +782,7 @@ cvar_t *Cvar_Create(const char *name, const char *string, int cvarflags)
 	}
 	StringToRGB_W(v->string, v->color);
 	v->modified = true;
+	MenuQC_CvarChanged(v);
 #ifdef FTE_PEXT_CSQC
 	CSQC_Client_CvarChanged(v);
 #endif
@@ -1207,6 +1214,7 @@ void Cvar_Set_tp_f(void)
 		}
 		var = Cvar_Create(var_name, Cmd_Argv(2), 0);
 		var->teamplay = true;
+		MenuQC_CvarChanged(var); // from now on hidden from the module
 	}
 }
 
@@ -1487,6 +1495,12 @@ void Cvar_Set_Calc_f(void)
 		var1len = strlen (var->string);
 		var2len = strlen (var2->string);
 		pos = atoi (Cmd_Argv (4));
+
+		// the result and its terminator must fit in buf
+		if (pos < 0 || pos > (int) sizeof (buf) - 1 - var2len) {
+			Com_Printf ("set_substr: invalid pos or string length exceeded\n");
+			return;
+		}
 
 		strlcpy (buf, var->string, sizeof (buf));
 

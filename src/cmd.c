@@ -32,6 +32,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "utils.h"
 #include "keys.h"
 #include "hash.h"
+#include "menuqc.h"
 #include <pcre2.h>
 
 typedef struct {
@@ -75,7 +76,7 @@ cvar_t cl_curlybraces = {"cl_curlybraces", "0"};
 static void OnChange_remote_capabilities(cvar_t *var, char *string, qbool *cancel);
 cvar_t cl_remote_capabilities = {"cl_remote_capabilities", REMOTE_CAPABILITIES, CVAR_NOTFROMSERVER,
 				   OnChange_remote_capabilities};
-hashtable_t *rc_hash;
+static hashtable_t *rc_hash;
 static hashtable_t *rc_warned;
 #endif
 
@@ -93,60 +94,29 @@ cbuf_t *cbuf_current = NULL;
 #ifndef SERVERONLY
 static void OnChange_remote_capabilities(cvar_t *var, char *string, qbool *cancel)
 {
-	char *cmd, *ent, *tmp;
+	char *cmd, *tmp;
 
-	if (cls.state != ca_disconnected)
-	{
+	if (cls.state != ca_disconnected) {
 		Com_Printf("You cannot change remote capabilities unless you are disconnected\n");
 		*cancel = true;
 		return;
 	}
 
-	if (!rc_hash || strlen(var->string) == 0)
-	{
-		goto add;
-	}
-
-	tmp = Q_strdup(var->string);
-	cmd = strtok(tmp, ",");
-	while (cmd != NULL)
-	{
-		Com_DPrintf("Removing %s from remote capabilities\n", cmd);
-
-		if ((ent = Hash_Get(rc_hash, cmd)))
-		{
-			Q_free(ent);
-			Hash_Remove(rc_hash, cmd);
-		}
-
-		cmd = strtok(NULL, ",");
-	}
-	Q_free(tmp);
-
-add:
-	if (!rc_hash)
-	{
+	if (!rc_hash) {
 		rc_hash = Hash_InitTable(512);
 	}
-	else
-	{
+	else {
 		Hash_Flush(rc_hash);
 	}
 
 	tmp = Q_strdup(string);
-	cmd = strtok(tmp, ",");
-	while (cmd != NULL)
-	{
+	for (cmd = strtok(tmp, ","); cmd; cmd = strtok(NULL, ",")) {
 		Com_DPrintf("Adding %s to capabilities\n", cmd);
 
-		if (!Hash_Get(rc_hash, cmd))
-		{
-			ent = Q_malloc(sizeof(char));
-			*ent = 1;
-			Hash_Add(rc_hash, cmd, (void *)ent);
+		if (!Hash_Get(rc_hash, cmd)) {
+			// Like rc_warned, the table itself marks each name as present.
+			Hash_Add(rc_hash, cmd, rc_hash, NULL);
 		}
-
-		cmd = strtok(NULL, ",");
 	}
 	Q_free(tmp);
 
@@ -164,7 +134,7 @@ qbool Cmd_RemoteAllowed(const char *name)
 		return true;
 	}
 
-	if (Hash_Get(rc_hash, (char *)name)) {
+	if (Hash_Get(rc_hash, name)) {
 		return true;
 	}
 
@@ -183,12 +153,12 @@ static qbool Cmd_RefuseRemote(const char *name)
 	if (!rc_warned) {
 		rc_warned = Hash_InitTable(64);
 	}
-	if (Hash_Get(rc_warned, (char *)name)) {
+	if (Hash_Get(rc_warned, name)) {
 		Com_DPrintf("Blocked %s: not in cl_remote_capabilities\n", name);
 		return true;
 	}
 	// The table itself marks a name, as Hash_Flush frees no data.
-	Hash_Add(rc_warned, (char *)name, rc_warned);
+	Hash_Add(rc_warned, name, rc_warned, NULL);
 	Com_Printf("Blocked %s: not in cl_remote_capabilities\n", name);
 	return true;
 }
@@ -2088,7 +2058,10 @@ static void Cmd_ExpandStringEx (const char *data, char *dest, qbool untrusted)
 				str = bestvar->string;
 				name_length = strlen(bestvar->name);
 #ifndef SERVERONLY
-				if (bestvar->teamplay)
+				// Text from a server, gamecode or a demo keeps its own buffer and
+				// checks; moved, its later $names would no longer be hidden.
+				if (bestvar->teamplay && cbuf_current != &cbuf_svc &&
+				        cbuf_current != &cbuf_server && cbuf_current != &cbuf_demo_extension)
 					cbuf_current = &cbuf_formatted_comms;
 #endif
 			}
@@ -2249,6 +2222,12 @@ static qbool Cmd_IsCvarAllowedInTeamPlayMacros( const char *command )
 			break;
 	}
 	return *s != NULL;
+}
+
+qbool Cmd_LineConfined(void)
+{
+	return gtf || cbuf_current == &cbuf_safe || cbuf_current == &cbuf_formatted_comms ||
+		cbuf_current == &cbuf_demo_extension || cbuf_current == &cbuf_svc;
 }
 
 //A complete command line has been parsed, so try to execute it
@@ -2452,8 +2431,9 @@ checkaliases:
 
 #if defined(FTE_PEXT_CSQC) && !defined(SERVERONLY)
 	// An unknown command, including a server stuffcmd, is offered to the module's
-	// CSQC_ConsoleCommand; if handled, the "Unknown command" message below is not
-	// printed. Without a loaded module the helper returns false.
+	// CSQC_ConsoleCommand, then, unless a server sent it, to menu.dat's
+	// m_consolecommand; if handled, the "Unknown command" message below is not
+	// printed. Without a loaded module the helpers return false.
 	{
 		// Sized to the command so long stufftext/alias lines are not truncated.
 		size_t len = strlen(Cmd_Argv(0)) + 1;
@@ -2471,7 +2451,7 @@ checkaliases:
 				snprintf(line, len, "%s", Cmd_Argv(0));
 			}
 			{
-				qbool handled = CSQC_Client_ConsoleCommand(line);
+				qbool handled = CSQC_Client_ConsoleCommand(line) || MenuQC_ConsoleCommand(line);
 				Q_free(line);
 				if (handled) {
 					goto done;
@@ -2481,11 +2461,12 @@ checkaliases:
 	}
 #endif
 
+#ifndef SERVERONLY
+	if (!cl_warncmd.integer && !developer.integer)
+		goto done;
+#endif
 	if (cbuf_current != &cbuf_svc)
-	{
-		if (cl_warncmd.integer || developer.integer)
-			Com_Printf ("Unknown command \"%s\"\n", Cmd_Argv(0));
-	}
+		Com_Printf ("Unknown command \"%s\"\n", Cmd_Argv(0));
 
 done:
 	cbuf_current = oldcontext;

@@ -27,7 +27,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "server.h"
 #endif
 #include "menu.h"
-#include "EX_browser.h"
+#include "menuqc.h"
 #include "Ctrl_Tab.h"
 #include "menu_demo.h"
 #include "menu_proxy.h"
@@ -280,6 +280,9 @@ static qbool M_Mouse_Select(const menu_window_t *uw, const mouse_state_t *m, int
 //=============================================================================
 
 void M_EnterMenu (int state) {
+	if (m_state == m_multiplayer && state != m_multiplayer)
+		Menu_MultiPlayer_CloseCard();
+
 	if (key_dest != key_menu) {
 		m_topmenu = state;
 		if (state != m_proxy) {
@@ -289,12 +292,20 @@ void M_EnterMenu (int state) {
 			scr_con_current = 0;
 		}
 	} else {
-		m_topmenu = m_none;
+		// Converting a fallback page to ImGui keeps it as the top built-in page.
+		if (state == m_imgui && m_topmenu == m_state) {
+			m_topmenu = state;
+		}
+		else {
+			m_topmenu = MenuQC_TopMenu(state, m_topmenu);
+		}
 	}
 
 	key_dest = key_menu;
 	m_state = state;
 	m_entersound = true;
+	if (state == m_multiplayer)
+		Menu_MultiPlayer_Open();
 }
 
 static void M_ToggleHeadMenus(int type)
@@ -319,6 +330,9 @@ static void M_ToggleHeadMenus(int type)
 }
 
 void M_ToggleMenu_f (void) {
+	if (MenuQC_ToggleMenu()) {
+		return;
+	}
 	if (M_ImGui_Enabled()) {
 		if (!M_ImGui_IsOpen()) {
 			M_ImGui_Open(MUI_PAGE_HOME);
@@ -355,6 +369,8 @@ void M_LeaveMenu (int parent) {
 void M_LeaveMenus (void) {
 //	m_entersound = true; // fixme: which value we must set ???
 
+	if (m_state == m_multiplayer)
+		Menu_MultiPlayer_CloseCard();
 	m_topmenu = m_none;
 	m_state   = m_none;
 	key_dest  = key_game;
@@ -382,6 +398,9 @@ static qbool	newmainmenu = false;
 menu_window_t m_main_window;
 
 void M_Menu_Main_f (void) {
+	if (MenuQC_LeavePage(m_topmenu)) {
+		return;
+	}
 	if (M_ImGui_Enabled()) {
 		M_ImGui_Open(MUI_PAGE_HOME);
 		return;
@@ -495,6 +514,9 @@ void M_Main_Key (int key) {
 	switch (key) {
 	case K_ESCAPE:
 	case K_MOUSE2:
+		if (MenuQC_LeavePage(m_topmenu)) {
+			break;
+		}
 		if (cls.state < ca_active)
 			key_dest = key_console;
 		else 
@@ -1284,7 +1306,7 @@ void M_Menu_Browser_f (void) {
 		M_ImGui_Open(MUI_PAGE_SERVERS);
 		return;
 	}
-	M_EnterMenu(m_multiplayer);
+	Menu_MultiPlayer_SwitchToServersTab();
 }
 
 void M_Menu_MultiPlayer_f (void)
@@ -1337,7 +1359,6 @@ void M_Init (void) {
 	Cvar_Register(&menu_botmatch_mod_old);
 
 	Cvar_Register(&menu_marked_bgcolor);
-	Browser_Init();
 	Cvar_ResetCurrentGroup();
 	Menu_Help_Init();	// help_files module
 	Menu_Demo_Init();	// menu_demo module
@@ -1350,20 +1371,20 @@ void M_Init (void) {
 	Cmd_AddCommand ("togglemenu", M_ToggleMenu_f);
 	Cmd_AddCommand ("toggleproxymenu", M_ToggleProxyMenu_f);
 
-	Cmd_AddCommand ("menu_main", M_Menu_Main_f);
+	MenuQC_AddMenuCommand("menu_main", M_Menu_Main_f);
 #ifndef CLIENTONLY
-	Cmd_AddCommand ("menu_singleplayer", M_Menu_SinglePlayer_f);
-	Cmd_AddCommand ("menu_load", M_Menu_Load_f);
-	Cmd_AddCommand ("menu_save", M_Menu_Save_f);
+	MenuQC_AddMenuCommand("menu_singleplayer", M_Menu_SinglePlayer_f);
+	MenuQC_AddMenuCommand("menu_load", M_Menu_Load_f);
+	MenuQC_AddMenuCommand("menu_save", M_Menu_Save_f);
 #endif
-	Cmd_AddCommand ("menu_multiplayer", M_Menu_MultiPlayer_f);
-	Cmd_AddCommand ("menu_slist", M_Menu_Browser_f);
-	Cmd_AddCommand ("menu_quickplay", M_Menu_QuickPlay_f);
-	Cmd_AddCommand ("menu_demos", M_Menu_Demos_f);
-	Cmd_AddCommand ("menu_options", M_Menu_Options_f);
-	Cmd_AddCommand ("help", M_Menu_Help_f);
-	Cmd_AddCommand ("menu_help", M_Menu_Help_f);
-	Cmd_AddCommand ("menu_quit", M_Menu_Quit_f);
+	MenuQC_AddMenuCommand("menu_multiplayer", M_Menu_MultiPlayer_f);
+	MenuQC_AddMenuCommand("menu_slist", M_Menu_Browser_f);
+	MenuQC_AddMenuCommand("menu_quickplay", M_Menu_QuickPlay_f);
+	MenuQC_AddMenuCommand("menu_demos", M_Menu_Demos_f);
+	MenuQC_AddMenuCommand("menu_options", M_Menu_Options_f);
+	MenuQC_AddMenuCommand("help", M_Menu_Help_f);
+	MenuQC_AddMenuCommand("menu_help", M_Menu_Help_f);
+	MenuQC_AddMenuCommand("menu_quit", M_Menu_Quit_f);
 }
 
 void M_Shutdown(void)
@@ -1455,6 +1476,11 @@ void M_Draw(void)
 
 // Return true if the system should execute the key, false if we want it to pass to M_Keydown
 qbool Menu_ExecuteKey (int key) {
+	// The keys the menu module is not given run their bindings
+	if (MenuQC_HasKeys()) {
+		return true;
+	}
+
 	// This always turns into /togglemenu anyway
 	if (key == K_ESCAPE) {
 		return true;
@@ -1471,7 +1497,7 @@ qbool Menu_ExecuteKey (int key) {
 	}
 
 	// Other function keys should execute
-	if (key >= K_F1 && key <= K_F12)
+	if (Key_IsFunctionKey(key))
 		return true;
 
 	// Capture everything else

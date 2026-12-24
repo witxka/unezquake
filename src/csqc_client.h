@@ -40,11 +40,12 @@ void CSQC_Client_QueueDownload(const char *name);
 void CSQC_Client_FlushDownloadQueue(void);  // per-frame: start one queued request
 qbool CSQC_Client_AllowWireModelName(const char *name); // capped distinct-name table
 qbool CSQC_Client_AllowModuleSound(const char *name);  // capped distinct-name table
-qbool CSQC_Client_RegisterModuleCvar(const char *name); // validate/cap/track module cvar
+struct cvar_s *CSQC_Client_CreateModuleCvar(const char *name, const char *value); // NULL when refused
 void CSQC_Client_ClearModuleCvars(void);
 void CSQC_Client_SetCvar(cvar_t *var, char *value); // #72 write; an engine cvar gets the user's value back on unload
 const char *CSQC_Client_CvarSaveValue(cvar_t *var); // value config files save: the user's, not the module's
 qbool CSQC_CvarReadDenied(const char *name); // cvar hidden from the module (cvar builtins, autocvars)
+char *CSQC_GetBind(int key); // the bind in effect, NULL for one that may hold a secret
 void CSQC_Client_CvarChanged(cvar_t *var); // mirror a changed cvar into the module's autocvar globals
 void CSQC_Client_GetScreenSize(int *w, int *h); // vid.width/height (VF_SCREENVSIZE)
 void CSQC_Client_DrawText(float x, float y, const char *text, int r, int g, int b, float alpha, float scale);
@@ -55,6 +56,13 @@ void CSQC_Client_Abort(const char *msg);   // fatal: disconnects the client
 // beyond numstrings returns NULL; also decodes the client temp-string range.
 // Installed as vm->get_string.
 char *CSQC_Client_GetString(struct pr1vm_s *vm, int num);
+
+// SOLID_* values (csdefs.qc).
+#define CSQC_SOLID_NOT		0
+#define CSQC_SOLID_TRIGGER	1
+#define CSQC_SOLID_BBOX		2
+#define CSQC_SOLID_BSP		4
+#define CSQC_SOLID_BSPTRIGGER	22
 
 // Entity pool (slot != server number). entnum helpers work on pool slots;
 // network numbers are kept in a number->slot map (svc 76/92). Slot 0 = world.
@@ -70,7 +78,6 @@ int CSQC_Client_EntityEntNum(struct pr1vm_s *vm, int slot); // .entnum of an are
 qbool CSQC_Client_EntUsed(int slot);   // slot in use (network or spawn)
 void CSQC_Client_LinkBounds(struct pr1vm_s *vm, int slot); // recompute .absmin/.absmax
 int CSQC_Client_EntSpawnBase(void);   // first usable slot (1)
-int CSQC_Client_EntUsedCount(void);
 int CSQC_Client_FindField(struct pr1vm_s *vm, const char *name); // field offset in float words / -1
 // Hot-path offset cache: resolved once when the module loads; builtins read the
 // array instead of scanning globaldefs/fielddefs by name every frame.
@@ -132,13 +139,17 @@ void CSQC_Client_UpdateLocalEntnum(void);
 
 // #371 deltalisten: registry of per-model entity update callbacks. The module
 // callback runs as CSQC_Ent_Update: `self` and `.entnum` are set by the engine,
-// PARM0 = isnew. name=="*" matches all models; func<=0 unregisters. The player
-// listener receives the authoritative (no-lerp) player_state.
+// PARM0 = isnew. name=="*" matches all models; func<=0 unregisters. Players get the
+// newest player_state, or are packet entities on replacement deltas; the flags
+// (RSES_*) apply to packet entities only.
 void CSQC_Client_DeltaListen(const char *model, int func, int flags);
 // MASK_DELTA: a delta callback returning !=0 means the engine does not draw the
 // entity (the module draws it via #301); getters for cl_ents.c.
 qbool CSQC_Client_DeltaPlayerOwned(int pnum);
 qbool CSQC_Client_DeltaEntityOwned(int number);
+qbool CSQC_Client_DeltaEntitySlot(int slot); // arena slot the entity bridge maps to a packet entity
+qbool CSQC_Client_DeltaSlot(int slot); // arena slot either bridge (players or packet entities) maps
+void CSQC_Client_DeltaLink(void); // the deltalisten callbacks, called by the engine's entity link
 
 // `#351 setlistener` sets the module's audio listener, used by S_Update.
 void CSQC_Client_SetListener(const float *origin, const float *forward, const float *right, const float *up);
@@ -150,6 +161,7 @@ qbool CSQC_Client_SetViewProperty(int prop, int argc, const float *args);
 void CSQC_Client_ApplyViewProps(void);
 void CSQC_Client_SnapshotEngineView(void); // engine camera, restored by clearscene
 void CSQC_Client_ResetViewProps(void); // #300 clearscene: reset view properties
+void CSQC_Client_CalcRefdef(int entnum); // #640 V_CalcRefdef: engine first-person view for the entity
 // Gates the engine sbar/HUD (#303 VF_DRAWENGINESBAR) and crosshair
 // (VF_DRAWCROSSHAIR) behind the CSQC takeover; clearscene defaults both to false.
 qbool CSQC_Client_DrawEngineSbar(void);
@@ -169,6 +181,7 @@ int CSQC_Client_ModelIndexKnown(const char *name); // 0 if not found
 int CSQC_Client_ModelIndex(const char *name);  // 0 if empty name / registry exhausted (a missing file still yields a stable csqc slot)
 int CSQC_Client_ModelIndexFromFloat(float f);
 struct model_s *CSQC_Client_ModelForIndex(int idx); // NULL if absent
+cmodel_t *CSQC_Client_ClipModelForIndex(int idx); // clip model of an inline ("*N") model, else NULL
 const char *CSQC_Client_ModelNameForIndex(int idx); // #334: reverse lookup (NULL if absent)
 void CSQC_Client_ModelReset(void);
 // Reload CSQC model(s) whose name matches a downloaded file (downloadname =
@@ -182,7 +195,7 @@ int CSQC_Client_Active(void);   // module loaded and not in error
 qbool CSQC_Client_PreBegin(void);
 void CSQC_Client_SnapshotAccepted(qbool timed);
 void CSQC_Client_SignonFrame(void); // every client frame: module and csprogs downloads
-void CSQC_Client_Frame(void);   // every client frame: per-frame globals + deltalisten bridges
+void CSQC_Client_Frame(void);   // every client frame: per-frame globals
 void CSQC_Client_ConnectCheck(void); // world entry: time base + fallback module load
 void CSQC_Client_Disconnect(void);  // CSQC_Shutdown + unload + command removal
 void CSQC_Client_Update(void);   // every 2D frame: WorldLoaded-once + UpdateView
@@ -228,21 +241,9 @@ void CSQC_Client_MakeVectors(float *ang);
 // v_right/v_up from a direction.
 void CSQC_Client_VectorVectors(float *dir);
 
-// #460-469 string-buffers (DP). handle = 1-based; strings are deep-copied.
-int CSQC_Client_BufCreate(void);
-void CSQC_Client_BufDel(int handle);
-int CSQC_Client_BufGetSize(int handle);
-int CSQC_Client_BufAdd(int handle, const char *s, int order);
-const char *CSQC_Client_BufGet(int handle, int idx);
-int CSQC_Client_BufSet(int handle, int idx, const char *s);
-int CSQC_Client_BufFree(int handle, int idx);
-int CSQC_Client_BufCopy(int from, int to);
-int CSQC_Client_BufSort(int handle, int prefixlen, int backward);
-char *CSQC_Client_BufImplode(int handle, const char *glue);
-void CSQC_Client_BufReset(void);
-
 // 2D graphics (draw.h/r_draw*; coordinates are raw video pixels, like DrawText).
 // Helpers for csqc_builtins.c.
+void CSQC_Client_SetDrawFlag(int flag);
 void CSQC_Client_DrawFill(float x, float y, float w, float h, int r, int g, int b, float alpha);
 qbool CSQC_Client_DrawPic(float x, float y, float w, float h, const char *name, int r, int g, int b, float alpha); // returns: pic found (#322)
 void CSQC_Client_DrawSubPic(float x, float y, float w, float h, const char *name, float srcx, float srcy, float srcw, float srch, int r, int g, int b, float alpha);
@@ -253,26 +254,30 @@ qbool CSQC_Client_IsCachedPic(const char *name);  // #316 iscachedpic
 qbool CSQC_Client_PicSize(const char *name, float *w, float *h); // #318 drawgetimagesize
 void CSQC_Client_SetClipArea(float x, float y, float w, float h); // #324
 void CSQC_Client_ResetClipArea(void);    // #325
+typedef struct csqc_cliparea_s {
+	qbool on;
+	float x, y, w, h;
+} csqc_cliparea_t;
+// Exchanges *area with the clip area in effect, for a module that keeps its own.
+void CSQC_Client_SwapClipArea(csqc_cliparea_t *area);
 float CSQC_Client_StringWidth(const char *text, qbool usecolours, float fontsize_x);
 // The active VM's `drawfontscale` (vector): the x component scales text for the
 // draw/measure handlers. No global -> 1.0; guard `x==0 && y==0` (both zero =
 // "scale disabled") -> 1.0. The y component is not applied (ezquake fonts are
 // uniform).
 float CSQC_Client_DrawFontScaleX(struct pr1vm_s *vm);
+void CSQC_Client_DrawFontScaleReset(void); // after a module in either VM is freed
 qbool CSQC_Client_PrecachePic(const char *name);
 qbool CSQC_Client_PicSafe(const char *name); // .lmp header/size pre-check
 
-// #343 setcursormode: module cursor state and drawing. While the CSQC cursor is
-// active, the mouse grab logic honors CSQC_Client_CSQCCursor() and SCR_DrawCursor
-// draws the module's cursor (image/hotspot/scale). #344 reads the pointer
-// position.
-void CSQC_Client_SetCursorMode(qbool usecursor, const char *image, float hotspot_x, float hotspot_y, float scale);
+// #343 setcursormode: while the CSQC cursor is active, the mouse grab logic honors
+// CSQC_Client_CSQCCursor() and SCR_DrawCursor draws the module's cursor. #344 reads
+// the pointer position. The state is the csqcvm_mouse_t of the module.
 qbool CSQC_Client_CSQCCursor(void);  // usecursor=1 && module loaded && in game
+qbool CSQC_Client_MouseFree(void);   // the pointer moves freely now, for whoever has the keys
 void CSQC_Client_DrawCursor(void);   // draw the module cursor (SCR_DrawCursor)
 void CSQC_Client_GetCursorPos(float *x, float *y); // pointer position (#344)
-qbool CSQC_Client_CursorRequested(void); // module's setcursormode bit, regardless of key_dest
-void CSQC_Client_AccumMouseDelta(float dx, float dy); // raw render-2D motion (in_sdl2.c)
-void CSQC_Client_TakeMouseDelta(float *x, float *y); // motion since the last call, then reset
+void CSQC_Client_AccumMouseDelta(float dx, float dy); // motion for getmousepos, unscaled (in_sdl2.c)
 void CSQC_Client_ScaleCursorDelta(float *x, float *y); // render-2D -> vid.conwidth (mouse delta)
 void CSQC_Client_SetSensitivityScale(float scale); // #346 setsensitivityscaler
 float CSQC_Client_SensitivityScale(void); // sensitivity multiplier (1 when inactive)
@@ -296,6 +301,7 @@ int CSQC_Client_QCToKeynum(int code);
 #define IE_ACCELEROMETER 4
 #define IE_FOCUS		5
 #define IE_JOYAXIS		6
+#define IE_PASTE		8
 #endif
 
 // Runtime gate for the CSQC parsers: only the negotiated FTE_PEXT_CSQC bit is
@@ -341,6 +347,10 @@ qbool CSQC_Client_ParseDamage(float save, float take, const vec3_t source);
 // play the sound). self = the arena entity by entnum, or world.
 qbool CSQC_Client_EventSound(int entnum, int channel, const char *name, float vol,
 	float atten, const vec3_t pos, float pitchmod, float flags);
+// An active CSQC scene uses CSQC/server movement audio, matching upstream.
+// Do not also inject native PMove feedback or suppress the server's sounds.
+// No scene (including an unloaded/failed module) retains native prediction.
+qbool CSQC_Client_HandlesMovementSounds(void);
 
 // Network forced-angles callback. true if the module returned != 0 (the engine does
 // not apply its own angle).
@@ -365,22 +375,6 @@ qbool CSQC_Client_EntTrail(int slot, vec3_t start, vec3_t end, int type);
 // The same for the trail r_rockettrail selects, or r_grenadetrail for a grenade.
 void CSQC_Client_MissileTrail(int slot, vec3_t start, vec3_t end, qbool grenade);
 int *CSQC_Client_CoronaSlot(int slot);
-
-// Engine-internal builtin slots for name-mapped `#0` builtins (the module declares
-// `= #0`, resolved by name at load; these numbers never appear in csprogs). Above
-// the highest module-visible number (742), below CSQC_MAX_BUILTINS (1024).
-#define CSQC_BUILTIN_CHECKBUILTIN	1023
-#define CSQC_BUILTIN_ARGC			1021
-#define CSQC_BUILTIN_GETPLAYERKEYFLOAT	1020
-#define CSQC_BUILTIN_SERVERKEYFLOAT	1019
-// Aborting stub for an unknown `#0` name: calling it fails the module;
-// checkbuiltin still reports 0.
-#define CSQC_BUILTIN_NAMED_UNKNOWN	1022
-
-// Resolve `#0` name-mapped builtins of freshly loaded csprogs: functions with
-// first_statement == 0 (i > 0) get a numeric slot by name; unknown names map to
-// the aborting stub above. Called by the loader after PR1VM_LoadData.
-void CSQCVM_ResolveNamedBuiltins(struct pr1vm_s *vm);
 
 // Client wrapper over PR1VM_SetString: strings in the module string area are
 // stored as offsets without a copy; anything else becomes a garbage-collected

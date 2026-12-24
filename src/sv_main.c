@@ -273,7 +273,7 @@ static void OnChange_replacementdeltas(cvar_t *var, char *value, qbool *cancel)
 		svs.fteprotocolextensions2 &= ~FTE_PEXT2_REPLACEMENTDELTAS;
 	}
 }
-cvar_t sv_pext_replacementdeltas = {"sv_pext_replacementdeltas", "0", CVAR_NONE, OnChange_replacementdeltas};
+cvar_t sv_pext_replacementdeltas = {"sv_pext_replacementdeltas", "1", CVAR_NONE, OnChange_replacementdeltas};
 
 #if defined(FTE_PEXT_TRANS)
 cvar_t sv_pext_ezquake_verfortrans = {"pext_ezquake_verfortrans", "7814", CVAR_NONE};
@@ -1722,7 +1722,7 @@ static void SVC_DirectConnect (void)
 
 #ifdef PROTOCOL_VERSION_FTE2
 	newcl->fteprotocolextensions2 = protextsupported2;
-	/* A client-supplied mask must not bypass the server's RD opt-in. */
+	/* A client-supplied mask must not bypass the server's RD setting. */
 	if (!(svs.fteprotocolextensions2 & FTE_PEXT2_REPLACEMENTDELTAS) && !SV_EntityCapacityRequiresRD())
 		newcl->fteprotocolextensions2 &= ~FTE_PEXT2_REPLACEMENTDELTAS;
 #endif // PROTOCOL_VERSION_FTE2
@@ -1915,15 +1915,16 @@ int Rcon_Validate (char *client_string, char *password1)
 		}
 
 		if ((int)sv_timestamplen.value) {
-			time_t server_time, client_time = 0;
+			time_t server_time;
+			uint64_t client_time = 0;
 			double difftime_server_client;
 
 			time(&server_time);
-			for (i = 0; i < sizeof(client_time) * 2; i += 2) {
-				client_time += (char2int((unsigned char)time_start[i]) << (4 + i * 4)) +
-				               (char2int((unsigned char)time_start[i + 1]) << (i * 4));
+			for (i = 0; i < sizeof(time_t) * 2; i += 2) {
+				client_time += ((uint64_t)char2int((unsigned char)time_start[i]) << (4 + i * 4)) +
+				               ((uint64_t)char2int((unsigned char)time_start[i + 1]) << (i * 4));
 			}
-			difftime_server_client = difftime(server_time, client_time);
+			difftime_server_client = difftime(server_time, (time_t)client_time);
 
 			if (difftime_server_client > (double)sv_timestamplen.value || difftime_server_client < -(double)sv_timestamplen.value) {
 				return 0;

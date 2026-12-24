@@ -29,6 +29,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "vfs.h"
 #include "server.h"
 #include "sv_world.h"
+#include "menuqc.h"
 #endif
 
 extern cvar_t maxclients;
@@ -185,6 +186,10 @@ void SV_LoadGame_f(void)
 		return;
 	}
 
+#ifndef SERVERONLY
+	MenuQC_Close(false);
+#endif
+
 	if (fscanf (f, "%i\n", &version) != 1) {
 		fclose (f);
 		Con_Printf ("Error reading savegame data\n");
@@ -233,6 +238,10 @@ void SV_LoadGame_f(void)
 	Host_EndGame();
 	CL_BeginLocalConnection ();
 #endif
+
+	// a recording ends with its map, as with the map command
+	if (sv.mvdrecording)
+		SV_MVDStop_f();
 
 	SV_SpawnServer(mapname, false, NULL, true);
 

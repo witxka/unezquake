@@ -25,6 +25,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "hud.h"
 #include "hud_common.h"
 #include "csqc_client.h"
+#include "menuqc.h"
 #include "vx_stuff.h"
 #include "settings.h"
 #include "teamplay.h"
@@ -175,6 +176,7 @@ static qbool CL_GetNQDemoMessage (void)
 			// so the bogus time on the first frame doesn't count
 			if (cls.framecount == cls.td_startframe + 1) {
 				cls.td_starttime = Sys_DoubleTime();
+				MenuQC_Close(true);
 				key_dest = key_game;
 			}
 		}
@@ -557,6 +559,8 @@ static void NQD_ParseServerData(void)
 		strlcpy(cl.sound_name[numsounds], str, sizeof(cl.sound_name[0]));
 		// S_TouchSound (str); @ZQ@
 	}
+
+	FS_MapPackage_Mount(cl.model_name[1]);
 
 	// now we try to load everything else until a cache allocation fails
 	cl.clipmodels[1] = CM_LoadMap(cl.model_name[1], true, CM_VIS_AUTO, NULL, &cl.map_checksum2);
@@ -1078,7 +1082,7 @@ void NQD_LinkEntities (void)
 		
 		// add automatic particle trails
 		if ((modelflags & ~EF_ROTATE) || (model->traileffect != P_INVALID && PScript_DynamicActive())) {
-			CL_AddParticleTrail(&ent, cent, &cst_lt, state);
+			CL_AddParticleTrail(&ent, cent, &cst_lt, state, true);
 		}
 
 		VectorCopy(ent.origin, cent->lerp_origin);

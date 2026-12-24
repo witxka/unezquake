@@ -410,6 +410,7 @@ typedef struct client_s
 	double          whensaid[10];           // JACK: For floodprots
 	int             whensaidhead;           // Head value for floodprots
 	double          lockedtill;
+	qbool           penalties_restored;
 
 	FILE			*upload;
 	char			uploadfn[MAX_QPATH];
@@ -619,6 +620,7 @@ typedef struct mvddest_s
 
 	char *record_path; // owns the path used to open the MVD file
 	char *record_relpath; // owns the game-relative path passed to the finish script
+	char *final_path; // owns where record_path moves when the recording completes
 	char *name; // basename within record_path
 
 	char *cache;
@@ -1196,7 +1198,8 @@ qbool MVDWrite_HiddenBlock(const void* data, int length);
 void SV_MVD_Record_f (void);
 void SV_MVDEasyRecord_f (void);
 
-void SV_MVDStop (int reason, qbool mvdonly);
+typedef enum { MVD_FINISH, MVD_CANCEL, MVD_DISCONNECTED, MVD_ERROR } mvd_stop_t;
+int SV_MVDStop (mvd_stop_t reason, qbool mvdonly);
 void SV_MVDStop_f (void);
 qbool SV_MVDWritePackets (int num);
 void SV_MVD_SendInitialGamestate(mvddest_t *dest);
@@ -1207,10 +1210,10 @@ void SV_MVD_FinishMap(void);
 void SV_MVD_FlushCurrentFrame(void);
 qbool SV_MVD_WriteRDMessage(sizebuf_t *msg, qbool initial);
 
-mvddest_t	*DestByName (char *name);
 qbool		DestClose (mvddest_t *d, qbool destroyfiles);
 const char *SV_GetAdvertisedGamedir(void);
 
+void DestFlush(qbool complete);
 int DemoWriteDest (void *data, int len, mvddest_t *d);
 
 extern demo_t	demo; // server demo struct
@@ -1247,7 +1250,7 @@ char *SV_MVDNum(int num);
 //
 
 char	*SV_PrintTeams (void);
-void	SV_RunOnRecordFinish(char *relpath, qbool destroyfiles);
+void	SV_RunOnRecordFinish(char *relpath);
 qbool	SV_DirSizeCheck (void);
 char	*SV_CleanName (unsigned char *name);
 int     Dem_CountPlayers (void);
@@ -1261,6 +1264,7 @@ void	SV_LastScores_f (void);
 void	SV_LastStats_f (void);
 void	SV_DemoList_f (void);
 void	SV_DemoListRegex_f (void);
+qbool SV_CancelRecording(const char *path);
 void	SV_MVDRemove_f (void);
 void	SV_MVDRemoveNum_f (void);
 void	SV_MVDInfoAdd_f (void);
@@ -1290,6 +1294,8 @@ void QTV_Streams_UserList (void);
 void QTV_Client_UserList (client_t *client);
 const char* SV_MVDDemoName(void);
 qbool SV_FormatActiveDemoTxtPath(char *path, size_t size);
+qbool SV_FormatRecordingTxtPath(char *path, size_t size);
+qbool SV_DemoIsHiddenName(const char *name);
 
 //
 // sv_login.c

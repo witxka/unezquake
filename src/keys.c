@@ -22,13 +22,14 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include <wchar.h>
 #include "quakedef.h"
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #include "cl_session.h"
 #include "textencoding.h"
 #include "menu.h"
 #include "keys.h"
 #include "input.h"
 #include "csqc_client.h"
+#include "menuqc.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -2174,6 +2175,11 @@ qbool Key_IsConsoleToggle (int key)
 	return (key == '`' || key == '~');
 }
 
+qbool Key_IsFunctionKey(int key)
+{
+	return key >= K_F1 && key < K_INS;
+}
+
 // Will tell if the key should be currently translated into a command bound to it
 // or send it to some client module.
 static qbool Key_ConsoleKey(int key)
@@ -2511,6 +2517,9 @@ void Key_Event (int key, qbool down)
 
 	assert (key >= 0 && key <= 255);
 
+	// A built-in page closed over the module's menu earlier in this batch left key_game.
+	MenuQC_SyncKeyDest();
+
 	if (key >= K_MOUSE1 && key <= K_MOUSE8)
 	{
 		// if the Mouse_ButtonEvent return true means that the window which received
@@ -2560,6 +2569,12 @@ void Key_Event (int key, qbool down)
 		}
 	}
 
+	if (MenuQC_KeyEvent(key, unichar, down)) {
+		Key_EventConsumed(key, down);
+		lastKeyDown = 0;
+		return;
+	}
+
 	Key_EventEx (key, unichar, down);
 
 	// Store this as we may need it for subsequent SDL_TextInput event
@@ -2593,18 +2608,18 @@ void Key_Event_TextInput(wchar unichar)
  * already held when a session acquired input. */
 void Key_SetModifiers(unsigned int modifiers)
 {
-	keydown[K_LCTRL] = (modifiers & KMOD_LCTRL) != 0;
-	keydown[K_RCTRL] = (modifiers & KMOD_RCTRL) != 0;
-	keydown[K_CTRL] = (modifiers & KMOD_CTRL) != 0;
-	keydown[K_LSHIFT] = (modifiers & KMOD_LSHIFT) != 0;
-	keydown[K_RSHIFT] = (modifiers & KMOD_RSHIFT) != 0;
-	keydown[K_SHIFT] = (modifiers & KMOD_SHIFT) != 0;
-	keydown[K_LALT] = (modifiers & KMOD_LALT) != 0;
-	keydown[K_RALT] = (modifiers & KMOD_RALT) != 0;
-	keydown[K_ALT] = (modifiers & KMOD_ALT) != 0;
-	keydown[K_LWIN] = (modifiers & KMOD_LGUI) != 0;
-	keydown[K_RWIN] = (modifiers & KMOD_RGUI) != 0;
-	keydown[K_WIN] = (modifiers & KMOD_GUI) != 0;
+	keydown[K_LCTRL] = (modifiers & SDL_KMOD_LCTRL) != 0;
+	keydown[K_RCTRL] = (modifiers & SDL_KMOD_RCTRL) != 0;
+	keydown[K_CTRL] = (modifiers & SDL_KMOD_CTRL) != 0;
+	keydown[K_LSHIFT] = (modifiers & SDL_KMOD_LSHIFT) != 0;
+	keydown[K_RSHIFT] = (modifiers & SDL_KMOD_RSHIFT) != 0;
+	keydown[K_SHIFT] = (modifiers & SDL_KMOD_SHIFT) != 0;
+	keydown[K_LALT] = (modifiers & SDL_KMOD_LALT) != 0;
+	keydown[K_RALT] = (modifiers & SDL_KMOD_RALT) != 0;
+	keydown[K_ALT] = (modifiers & SDL_KMOD_ALT) != 0;
+	keydown[K_LWIN] = (modifiers & SDL_KMOD_LGUI) != 0;
+	keydown[K_RWIN] = (modifiers & SDL_KMOD_RGUI) != 0;
+	keydown[K_WIN] = (modifiers & SDL_KMOD_GUI) != 0;
 }
 
 void Key_ClearStates (void) 

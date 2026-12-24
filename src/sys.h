@@ -24,12 +24,17 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "q_platform.h"
 
-#ifdef _WIN32
+#ifndef SERVERONLY
+#define Sys_MSleep(x) SDL_Delay(x)
+#elif defined(_WIN32)
 #define Sys_MSleep(x) Sleep(x)
-void Sys_ActiveAppChanged(void);
-void Sys_SessionInputPolicy(int disable_win_keys, qbool fullscreen, qbool text_entry);
 #else
 #define Sys_MSleep(x) usleep((x) * 1000)
+#endif
+
+#ifdef _WIN32
+void Sys_ActiveAppChanged(void);
+void Sys_SessionInputPolicy(int disable_win_keys, qbool fullscreen, qbool text_entry);
 #endif
 
 #ifndef _WIN32
@@ -59,8 +64,8 @@ typedef CRITICAL_SECTION sys_mutex_t;
 #include <pthread.h>
 typedef pthread_mutex_t sys_mutex_t;
 #else
-#include <SDL.h>
-typedef SDL_mutex *sys_mutex_t;
+#include <SDL3/SDL.h>
+typedef SDL_Mutex *sys_mutex_t;
 #endif
 
 qbool Sys_MutexInit(sys_mutex_t *mutex);
@@ -94,6 +99,8 @@ typedef unsigned long SysDirEnumHandle;
 #endif
 
 char *Sys_fullpath(char *absPath, const char *relPath, int maxLength);
+// Resolves against the current directory. The path need not exist.
+qbool Sys_AbsolutePath(const char *path, char *absolute, size_t size);
 SysDirEnumHandle  Sys_ReadDirFirst(sys_dirent *);               // 0 if failed
 int            Sys_ReadDirNext(SysDirEnumHandle, sys_dirent *); // 0 if failed (EOF)
 void           Sys_ReadDirClose(SysDirEnumHandle);
@@ -104,10 +111,15 @@ char * Sys_getcwd (char *buf, int bufsize);
 // file IO
 void Sys_mkdir (const char *path);
 int Sys_remove (char *path);
+// Opens a regular file for binary reading.
+FILE *Sys_FOpenRegular(const char *path);
 // Creates a new binary file for writing. On failure, returns NULL and sets errno.
 FILE *Sys_FOpenExclusive(const char *path);
 // Returns zero on success, EEXIST if the destination exists, or another error.
 int Sys_RenameNoReplace(const char *source, const char *destination);
+// Zero stops the search at the callback's request. A partial listing
+// still permits continuing the search but cannot rule out a file.
+#define SYS_ENUM_INCOMPLETE (-1)
 int Sys_EnumerateFiles (char *gpath, char *match, int (*func)(char *, int, void *), void *parm);
 
 // an error will cause the entire program to exit

@@ -104,6 +104,51 @@ else()
             $<$<CONFIG:Release>:-Werror=unused-variable>
     )
 
+    check_c_compiler_flag("-Wunused-but-set-variable" HAS_UNUSED_BUT_SET_VARIABLE)
+    if(HAS_UNUSED_BUT_SET_VARIABLE)
+        add_compile_options($<$<CONFIG:Release>:-Werror=unused-but-set-variable>)
+    endif()
+    # Clang groups file-scope globals under -Wunused-but-set-variable, keep those warnings
+    check_c_compiler_flag("-Wunused-but-set-global" HAS_UNUSED_BUT_SET_GLOBAL)
+    if(HAS_UNUSED_BUT_SET_GLOBAL)
+        add_compile_options("-Wno-error=unused-but-set-global")
+    endif()
+    check_c_compiler_flag("-Wdiscarded-qualifiers" HAS_DISCARDED_QUALIFIERS)
+    if(HAS_DISCARDED_QUALIFIERS)
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=discarded-qualifiers>)
+    endif()
+    # Clang's name for -Wdiscarded-qualifiers
+    check_c_compiler_flag("-Wincompatible-pointer-types-discards-qualifiers" HAS_INCOMPATIBLE_POINTER_TYPES_DISCARDS_QUALIFIERS)
+    if(HAS_INCOMPATIBLE_POINTER_TYPES_DISCARDS_QUALIFIERS)
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=incompatible-pointer-types-discards-qualifiers>)
+    endif()
+    check_c_compiler_flag("-Wmisleading-indentation" HAS_MISLEADING_INDENTATION)
+    if(HAS_MISLEADING_INDENTATION)
+        add_compile_options("-Werror=misleading-indentation")
+    endif()
+    check_c_compiler_flag("-Wpointer-sign" HAS_POINTER_SIGN)
+    if(HAS_POINTER_SIGN)
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=pointer-sign>)
+    endif()
+    check_c_compiler_flag("-Wunused-result" HAS_UNUSED_RESULT)
+    if(HAS_UNUSED_RESULT)
+        add_compile_options("-Werror=unused-result")
+    endif()
+    # Clang's counterpart of MSVC C5287
+    check_c_compiler_flag("-Wenum-enum-conversion" HAS_ENUM_ENUM_CONVERSION)
+    if(HAS_ENUM_ENUM_CONVERSION)
+        add_compile_options("-Werror=enum-enum-conversion")
+    endif()
+    check_c_compiler_flag("-Wstring-plus-int" HAS_STRING_PLUS_INT)
+    if(HAS_STRING_PLUS_INT)
+        add_compile_options("-Werror=string-plus-int")
+    endif()
+
+    # Const-preserving strchr and friends; _DEFAULT_SOURCE keeps the implicit defaults
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_compile_definitions(_ISOC23_SOURCE _DEFAULT_SOURCE)
+    endif()
+
     check_c_compiler_flag("-Wstrlcpy-strlcat-size" HAS_STRLCPY_STRLCAT_SIZE)
     if(HAS_STRLCPY_STRLCAT_SIZE)
         add_compile_options($<$<COMPILE_LANGUAGE:C>:-Werror=strlcpy-strlcat-size>)
@@ -236,6 +281,18 @@ if(ENABLE_DISCORD AND NOT EZQUAKE_SERVER_ONLY)
             ${DISCORD_DIR}/rpc_connection.cpp
             ${DISCORD_DIR}/serialization.cpp
     )
+    # Bundled RapidJSON intentionally relocates its values with memcpy. Keep
+    # the warnings visible without failing CI on this vendor implementation.
+    set_property(SOURCE ${DISCORD_DIR}/rpc_connection.cpp APPEND PROPERTY COMPILE_OPTIONS
+            $<$<CXX_COMPILER_ID:GNU>:-Wno-error=class-memaccess>)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND NOT MSVC)
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-Werror=nontrivial-memcall" HAS_NONTRIVIAL_MEMCALL)
+        if(HAS_NONTRIVIAL_MEMCALL)
+            set_property(SOURCE ${DISCORD_DIR}/rpc_connection.cpp APPEND PROPERTY COMPILE_OPTIONS
+                    -Wno-error=nontrivial-memcall)
+        endif()
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
         list(APPEND discord ${DISCORD_DIR}/connection_win.cpp ${DISCORD_DIR}/discord_register_win.cpp)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -369,12 +426,19 @@ if(RENDERER_VULKAN)
     find_package(Vulkan REQUIRED)
 endif()
 
+check_dependency(Cares    "libcares>=1.16.0" "c-ares"  "c-ares::cares"                REQUIRED CONFIG)
 check_dependency(Expat    "expat"      "EXPAT"              "expat::expat"                 REQUIRED CONFIG)
 check_dependency(FreeType "freetype2"  "Freetype"           "Freetype::Freetype"           OPTIONAL)
 check_dependency(JPEG     "libjpeg"    "JPEG"               "JPEG::JPEG"                   REQUIRED)
 check_dependency(Jansson  "jansson"    "jansson"            "jansson::jansson"             REQUIRED)
 check_dependency(PNG      "libpng"     "PNG"                "PNG::PNG"                     REQUIRED)
-check_dependency(SDL2     "sdl2"       "SDL2"               "SDL2::SDL2-static"            REQUIRED)
+# Integer wheel ticks require SDL 3.2.12; macOS also uses the press-and-hold
+# hint added in 3.4.0. The vcpkg overlay pins a newer version on all platforms.
+set(SDL3_MIN_VERSION "3.2.12")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(SDL3_MIN_VERSION "3.4.0")
+endif()
+check_dependency(SDL3     "sdl3>=${SDL3_MIN_VERSION}" "SDL3" "SDL3::SDL3-static"           REQUIRED)
 check_dependency(SndFile  "sndfile"    "SndFile"            "SndFile::sndfile"             REQUIRED)
 if(ENABLE_SPEEX)
     # Voice chat sends with Opus and also supports Speex from older clients.
@@ -793,15 +857,29 @@ set(client_headers
         ${SOURCE_DIR}/Ctrl_PageViewer.h
         ${SOURCE_DIR}/Ctrl_Tab.h
         ${SOURCE_DIR}/EX_FileList.h
-        ${SOURCE_DIR}/EX_browser.h
+        ${SOURCE_DIR}/sb_backend.h
+        ${SOURCE_DIR}/sb_list.h
+        ${SOURCE_DIR}/sb_list_dns.h
+        ${SOURCE_DIR}/sb_pingstatus.h
+        ${SOURCE_DIR}/sb_route_cache.h
+        ${SOURCE_DIR}/sb_route_worker.h
+        ${SOURCE_DIR}/sb_routes.h
+        ${SOURCE_DIR}/sb_serverinfo.h
+        ${SOURCE_DIR}/sb_source_file.h
+        ${SOURCE_DIR}/sb_source_http.h
+        ${SOURCE_DIR}/sb_source_master.h
+        ${SOURCE_DIR}/sb_source_worker.h
+        ${SOURCE_DIR}/sb_udp.h
         ${SOURCE_DIR}/EX_qtvlist.h
         ${SOURCE_DIR}/cdaudio.h
+        ${SOURCE_DIR}/cl_http.h
         ${SOURCE_DIR}/cl_slist.h
         ${SOURCE_DIR}/cl_view.h
         ${SOURCE_DIR}/client.h
         ${SOURCE_DIR}/config_manager.h
         ${SOURCE_DIR}/console.h
         ${SOURCE_DIR}/csqc_client.h
+        ${SOURCE_DIR}/csqc_vm.h
         ${SOURCE_DIR}/demo_controls.h
         ${SOURCE_DIR}/demo_extension_voice.h
         ${SOURCE_DIR}/document_rendering.h
@@ -824,11 +902,16 @@ set(client_headers
         ${SOURCE_DIR}/keys.h
         ${SOURCE_DIR}/logging.h
         ${SOURCE_DIR}/menu.h
+        ${SOURCE_DIR}/menu_browser_common.h
+        ${SOURCE_DIR}/menu_browser_servers.h
+        ${SOURCE_DIR}/menu_browser_sources.h
+        ${SOURCE_DIR}/menu_create_game.h
         ${SOURCE_DIR}/menu_demo.h
         ${SOURCE_DIR}/menu_ingame.h
         ${SOURCE_DIR}/menu_multiplayer.h
         ${SOURCE_DIR}/menu_options.h
         ${SOURCE_DIR}/menu_proxy.h
+        ${SOURCE_DIR}/menuqc.h
         ${SOURCE_DIR}/movie.h
         ${SOURCE_DIR}/movie_avi.h
         ${SOURCE_DIR}/mvd_utils.h
@@ -865,11 +948,19 @@ set(client
         ${SOURCE_DIR}/Ctrl_ScrollBar.c
         ${SOURCE_DIR}/Ctrl_Tab.c
         ${SOURCE_DIR}/EX_FileList.c
-        ${SOURCE_DIR}/EX_browser.c
-        ${SOURCE_DIR}/EX_browser_net.c
-        ${SOURCE_DIR}/EX_browser_pathfind.c
-        ${SOURCE_DIR}/EX_browser_ping.c
-        ${SOURCE_DIR}/EX_browser_sources.c
+        ${SOURCE_DIR}/sb_backend.c
+        ${SOURCE_DIR}/sb_list.c
+        ${SOURCE_DIR}/sb_list_dns.c
+        ${SOURCE_DIR}/sb_serverinfo.c
+        ${SOURCE_DIR}/sb_pingstatus.c
+        ${SOURCE_DIR}/sb_route_cache.c
+        ${SOURCE_DIR}/sb_route_worker.c
+        ${SOURCE_DIR}/sb_routes.c
+        ${SOURCE_DIR}/sb_source_file.c
+        ${SOURCE_DIR}/sb_source_http.c
+        ${SOURCE_DIR}/sb_source_master.c
+        ${SOURCE_DIR}/sb_source_worker.c
+        ${SOURCE_DIR}/sb_udp.c
         ${SOURCE_DIR}/EX_qtvlist.c
         ${SOURCE_DIR}/cd_null.c
         ${SOURCE_DIR}/cl_cam.c
@@ -878,6 +969,7 @@ set(client
         ${SOURCE_DIR}/cl_emoticons.c
         ${SOURCE_DIR}/cl_ents.c
         ${SOURCE_DIR}/cl_ezcsqc.c
+        ${SOURCE_DIR}/cl_http.c
         ${SOURCE_DIR}/cl_input.c
         ${SOURCE_DIR}/cl_mouseaccel.c
         ${SOURCE_DIR}/cl_main.c
@@ -929,11 +1021,22 @@ set(client
         ${SOURCE_DIR}/match_tools.c
         ${SOURCE_DIR}/match_tools_challenge.c
         ${SOURCE_DIR}/menu.c
+        ${SOURCE_DIR}/menu_browser_servers.c
+        ${SOURCE_DIR}/menu_browser_sources.c
+        ${SOURCE_DIR}/menu_create_game.c
         ${SOURCE_DIR}/menu_demo.c
         ${SOURCE_DIR}/menu_ingame.c
         ${SOURCE_DIR}/menu_multiplayer.c
         ${SOURCE_DIR}/menu_options.c
         ${SOURCE_DIR}/menu_proxy.c
+        ${SOURCE_DIR}/menuqc.c
+        ${SOURCE_DIR}/menuqc_builtins.c
+        ${SOURCE_DIR}/menuqc_ents.c
+        ${SOURCE_DIR}/menuqc_files.c
+        ${SOURCE_DIR}/menuqc_json.c
+        ${SOURCE_DIR}/menuqc_scene.c
+        ${SOURCE_DIR}/menuqc_slist.c
+        ${SOURCE_DIR}/menuqc_web.c
         ${SOURCE_DIR}/movie.c
         ${SOURCE_DIR}/mvd_autotrack.c
         ${SOURCE_DIR}/mvd_utils.c
@@ -978,7 +1081,7 @@ set(imgui
         ${IMGUI_DIR}/imgui_draw.cpp
         ${IMGUI_DIR}/imgui_tables.cpp
         ${IMGUI_DIR}/imgui_widgets.cpp
-        ${IMGUI_DIR}/backends/imgui_impl_sdl2.cpp
+        ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
         ${IMGUI_DIR}/backends/imgui_impl_opengl2.cpp
         ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
         ${IMGUI_DIR}/imgui.h
@@ -1097,6 +1200,16 @@ target_include_directories(unezquake PRIVATE
         $<$<BOOL:${ENABLE_DISCORD}>:${DISCORD_INCLUDE_DIR}>
 )
 
+# SDL3 does not expose its backend configuration in public headers. Shared
+# sessions load Xlib dynamically and need X11/XInput headers only at build time.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(X11 QUIET)
+    if(X11_FOUND AND X11_Xi_FOUND)
+        target_compile_definitions(unezquake PRIVATE EZ_SDL_X11_SESSIONS)
+        target_include_directories(unezquake PRIVATE ${X11_INCLUDE_DIR} ${X11_Xi_INCLUDE_PATH})
+    endif()
+endif()
+
 target_compile_definitions(unezquake PRIVATE
         BUILDSTRING="${CMAKE_SYSTEM_NAME}"
         CPUSTRING="${CMAKE_SYSTEM_PROCESSOR}"
@@ -1109,7 +1222,8 @@ target_compile_definitions(unezquake PRIVATE
         $<$<BOOL:${DEBUG_MEMORY_ALLOCATIONS}>:DEBUG_MEMORY_ALLOCATIONS>
         $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:WITH_RENDERING_TRACE>
 
-        $<$<PLATFORM_ID:Darwin>:GL_SILENCE_DEPRECATION>
+        # Match the empty definition in ImGui's OpenGL2 backend.
+        $<$<PLATFORM_ID:Darwin>:GL_SILENCE_DEPRECATION=>
 
         $<$<BOOL:${RENDERER_MODERN_OPENGL}>:RENDERER_OPTION_MODERN_OPENGL>
         $<$<BOOL:${RENDERER_CLASSIC_OPENGL}>:RENDERER_OPTION_CLASSIC_OPENGL>
@@ -1148,10 +1262,11 @@ target_link_libraries(unezquake PRIVATE
 
         Dep::zlib
         Dep::cURL
+        Dep::Cares
         Dep::Expat
         Dep::JPEG
         Dep::PCRE2
-        Dep::SDL2
+        Dep::SDL3
         Dep::Jansson
         Dep::SndFile
         Dep::PNG
@@ -1167,6 +1282,7 @@ target_link_libraries(unezquake PRIVATE
 
         OpenGL::GL
         Threads::Threads
+        $<$<PLATFORM_ID:Windows>:ws2_32;winmm>
 
         $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Windows>>:psapi>
         $<$<AND:$<BOOL:${ENABLE_DISCORD}>,$<PLATFORM_ID:Windows>>:advapi32>

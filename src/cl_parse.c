@@ -404,13 +404,13 @@ int CL_CalcNetStatistics(
     samples_pending = 0;
 
     ping_sum = 0;
-    ping_min =  99999999;
-    ping_max = -99999999;
+    ping_min =  99999999.0f;
+    ping_max = -99999999.0f;
     ping_dev_sum = 0;
 
     f_sum = 0;
-    f_min =  99999999;
-    f_max = -99999999;
+    f_min =  99999999.0f;
+    f_max = -99999999.0f;
     f_dev_sum = 0;
 
     lost_lost = 0;
@@ -814,6 +814,9 @@ void VWepModel_NextDownload (void)
 	CL_Prespawn ();
 }
 
+// Set when Map_NextDownload has checked for the map, so the models skip it.
+static qbool map_checked;
+
 void Model_NextDownload (void) 
 {
 	int	i;
@@ -824,7 +827,7 @@ void Model_NextDownload (void)
 	{
 		if (!com_serveractive || developer.value)
 			Com_DPrintf ("Checking models...\n");
-		cls.downloadnumber = 1;
+		cls.downloadnumber = map_checked ? 2 : 1;
 	}
 
 	cls.downloadtype = dl_model;
@@ -899,6 +902,27 @@ void Sound_NextDownload (void)
 	cls.downloadtype = dl_model;
 	Model_NextDownload ();
 
+}
+
+// Gets the map first and mounts its package, so what the package carries isn't
+// requested from the server. A map that can't be had is left for CM_LoadMap.
+static void Map_NextDownload(void)
+{
+	if (cls.downloadnumber == 0) {
+		map_checked = mod_loadmappackages.integer && cl.model_name[1][0];
+		cls.downloadtype = dl_map;
+		if (map_checked && !CL_CheckOrDownloadFile(cl.model_name[1])) {
+			return; // CL_FinishDownload comes back here
+		}
+	}
+
+	if (map_checked) {
+		FS_MapPackage_Mount(cl.model_name[1]);
+	}
+
+	cls.downloadnumber = 0;
+	cls.downloadtype = dl_sound;
+	Sound_NextDownload();
 }
 
 #ifdef FTE_PEXT_CHUNKEDDOWNLOADS
@@ -1160,6 +1184,9 @@ void CL_RequestNextDownload (void)
 		case dl_vwep_model:
 			VWepModel_NextDownload ();
 			break;
+		case dl_map:
+			Map_NextDownload();
+			break;
 		case dl_sound:
 			Sound_NextDownload ();
 			break;
@@ -1191,6 +1218,8 @@ void CL_FinishDownload(void)
 					Sys_remove(cls.downloadtempname);
 				}
 
+				// file lookups must see the new file before the models waiting for it load it
+				filesystemchanged = true;
 				CSQC_Client_ModelDownloadFinished(cls.downloadname);
 			}
 		} else {
@@ -1990,13 +2019,12 @@ void CL_ParseModellist (qbool extended)
 				}
 		} while (*str);
 	}
-	// We now get here after having received both soundlist and modellist, but no
-	// sounds have been downloaded yet, we must do that first, when that is finished
-	// it will call for model download 
+	// We now get here after having received both soundlist and modellist, but
+	// nothing has been downloaded yet; Map_NextDownload starts the chain.
 	// FIXME Implement a download queue later on and thus break this long chain of events
 	cls.downloadnumber = 0;
-	cls.downloadtype = dl_sound;
-	Sound_NextDownload();
+	cls.downloadtype = dl_map;
+	Map_NextDownload();
 }
 
 void CL_ParseBaseline (entity_state_t *es)
@@ -2223,7 +2251,8 @@ static qbool CL_ReconcilePredictedSoundChannel(int channel)
 		return false;
 	}
 
-	if ((channel == 2 || channel == 4) && cl_predict_sound.integer && !cl_nopred.integer) {
+	if ((channel == 2 || channel == 4) && cl_predict_sound.integer && !cl_nopred.integer &&
+		!CSQC_Client_HandlesMovementSounds()) {
 		return true;
 	}
 
@@ -2355,14 +2384,24 @@ void CL_ParseStartSoundPacket(qbool extended)
 
 	local_sound = ent == cl.playernum + 1;
 
+	if (CL_Demo_SkipMessage(true))
+		return;
+
+	// The module must see server sounds before native echo suppression or
+	// channel batching, with the original server entity number.
+	if (sound_num && CSQC_Client_EventSound(ent, channel, cl.sound_name[sound_num],
+		volume / 255.0, attenuation, pos, 1.0f, 0.0f)) {
+		predicted_echo = true;
+	}
+
 #ifdef FTE_PEXT_CSQC
-	if (sound_num && (cls.fteprotocolextensions & FTE_PEXT_CSQC) && CL_EZCSQC_Event_Sound(ent, channel, sound_num, volume/255.0, attenuation, pos, 1, 0)) {
+	if (sound_num && !predicted_echo && (cls.fteprotocolextensions & FTE_PEXT_CSQC) && CL_EZCSQC_Event_Sound(ent, channel, sound_num, volume/255.0, attenuation, pos, 1, 0)) {
 		predicted_echo = true;
 	}
 #endif
 
 	// Suppress movement sounds already played by local prediction.
-	if (sound_num && !predicted_echo && local_sound)
+	if (sound_num && !predicted_echo && local_sound && !CSQC_Client_HandlesMovementSounds())
 	{
 		if (cl_predict_sound.integer && !cl_nopred.integer)
 		{
@@ -2376,7 +2415,7 @@ void CL_ParseStartSoundPacket(qbool extended)
 
 	if (predicted_echo) {
 		// A later authoritative sound on this channel confirms the prediction won the server-side ordering.
-		if (channel >= 0 && channel < QW_SOUND_CHANNEL_COUNT) {
+		if (local_sound && channel >= 0 && channel < QW_SOUND_CHANNEL_COUNT) {
 			cl_pending_local_sounds[channel].op = PENDING_LOCAL_SOUND_NONE;
 		}
 		return;
@@ -2392,9 +2431,6 @@ void CL_ParseStartSoundPacket(qbool extended)
 		    ent = cl.playernum + 1;
 		}
     }
-
-	if (CL_Demo_SkipMessage(true))
-		return;
 
 	if (CL_ReconcilePredictedSoundChannel(channel) && local_sound) {
 		pending = &cl_pending_local_sounds[channel];
@@ -2416,9 +2452,7 @@ void CL_ParseStartSoundPacket(qbool extended)
 		return;
 	}
 
-	if (!CSQC_Client_EventSound(ent, channel, cl.sound_name[sound_num], volume / 255.0, attenuation, pos, 1.0f, 0.0f)) {
-		S_StartSound(ent, channel, cl.sound_precache[sound_num], pos, volume / 255.0, attenuation);
-	}
+	S_StartSound(ent, channel, cl.sound_precache[sound_num], pos, volume / 255.0, attenuation);
 
 	if (ent == cl.playernum+1)
 		TP_CheckPickupSound (cl.sound_name[sound_num], pos);
@@ -3248,7 +3282,7 @@ static void FlushString (const wchar *s, int level, qbool team, int offset)
 			Print_flags[Print_current] |= PR_NONOTIFY;
 		}
 
-		if (con_timestamps.integer && s0[0] && s0[0] != '\n' && s0[0] != '\r') {
+		if (level == PRINT_CHAT && con_timestamps.integer && s0[0] && s0[0] != '\n' && s0[0] != '\r') {
 			SYSTEMTIME lt;
 			char tmpbuf[16];
 			GetLocalTime(&lt);
