@@ -2462,11 +2462,16 @@ void VK_PopulateConfig(void)
 	glConfig.glsl_version = (const unsigned char*)"SPIR-V";
 }
 
+static const char* VK_DescriptiveString(void)
+{
+	const char* device = vk_options.physicalDeviceProperties.deviceName;
+	return (device && device[0]) ? device : "Vulkan";
+}
+
 /* ------------------------------------------------------------------ */
 /* WIP stubs for the 3D world / post-processing paths (2D image path is
  * implemented in vk_draw.c, textures in vk_texture.c). */
 
-static const char* VK_Stub_DescriptiveString(void) { return "vulkan (WIP 2D path)"; }
 static void VK_Stub_CvarForceRecompile(cvar_t* cvar) { (void)cvar; }
 static void VK_Stub_Viewport(int x, int y, int width, int height) { (void)x; (void)y; (void)width; (void)height; }
 static void VK_Stub_InvalidateViewport(void) {}
@@ -2588,7 +2593,7 @@ void VK_FillRendererAPI(void)
 {
 	// Meta
 	renderer.Shutdown = VK_Shutdown;
-	renderer.DescriptiveString = VK_Stub_DescriptiveString;
+	renderer.DescriptiveString = VK_DescriptiveString;
 	renderer.PrintGfxInfo = VK_PrintGfxInfo;
 
 	// Config/State
