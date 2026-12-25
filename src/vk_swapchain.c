@@ -52,7 +52,9 @@ qbool VK_CreateSwapChain(SDL_Window* window, VkInstance instance, VkSurfaceKHR s
 	createInfo.imageArrayLayers = 1;
 	createInfo.imageColorSpace = vk_options.physicalDeviceSurfaceFormat.colorSpace;
 	createInfo.imageFormat = vk_options.physicalDeviceSurfaceFormat.format;
-	if (vk_options.physicalDeviceSurfaceCapabilities.currentExtent.width == ~(uint32_t)0) {
+	/* Wayland reports UINT32_MAX for currentExtent: the client chooses the
+	 * extent from the window's pixel size. */
+	if (vk_options.physicalDeviceSurfaceCapabilities.currentExtent.width != ~(uint32_t)0) {
 		createInfo.imageExtent = vk_options.physicalDeviceSurfaceCapabilities.currentExtent;
 	}
 	else {
