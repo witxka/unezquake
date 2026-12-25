@@ -1963,27 +1963,19 @@ static qbool VID_ModeIsHighDensity(void)
 	return true;
 }
 
-static void VID_SDL_Init(void)
+static SDL_WindowFlags VID_SDL_WindowFlags(void)
 {
-	SDL_WindowFlags flags;
-	
-	if (glConfig.initialized == true) {
-		return;
-	}
-
-	VID_SDL_InitSubSystem();
-
 	// Render at the full pixel resolution of high density displays such as Retina, so frames are
 	// shown 1:1. ezQuake's resolutions are in pixels while SDL's window sizes, positions and display
 	// modes are in window coordinates, which are only pixels elsewhere (Windows is per-monitor DPI
 	// aware, Wayland scales to the display).
-	flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-#ifdef EZ_MULTIPLE_RENDERERS
+	SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef RENDERER_OPTION_VULKAN
 	/* SDL_Vulkan_GetInstanceExtensions() only returns extensions for
 	 * windows created with the Vulkan flag; select it for the Vulkan
-	 * renderer (vid_renderer 2).  SDL rejects the combination with
-	 * SDL_WINDOW_OPENGL, so drop the OpenGL flag for that case. */
-	if (vid_renderer.integer == 2) {
+	 * renderer.  SDL rejects the combination with SDL_WINDOW_OPENGL, so
+	 * drop the OpenGL flag for that case. */
+	if (R_UseVulkan()) {
 		flags |= SDL_WINDOW_VULKAN;
 		flags &= ~SDL_WINDOW_OPENGL;
 	}
@@ -1995,6 +1987,16 @@ static void VID_SDL_Init(void)
 	else {
 		flags |= (vid_win_borderless.integer > 0 ? SDL_WINDOW_BORDERLESS : 0);
 	}
+	return flags;
+}
+
+static void VID_SDL_Init(void)
+{
+	if (glConfig.initialized == true) {
+		return;
+	}
+
+	VID_SDL_InitSubSystem();
 
 	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS,
 		CL_SessionIsWorker() ||
@@ -2071,7 +2073,12 @@ static void VID_SDL_Init(void)
 				VID_SDL_GL_SetupWindowAttributes(vid_options[i]);
 				VID_SetupModeList();
 				VID_SetupResolution();
-				sdl_window = VID_SDL_CreateWindow(VID_ModeIsHighDensity() ? flags : (flags & ~SDL_WINDOW_HIGH_PIXEL_DENSITY));
+				{
+					/* The Vulkan-to-OpenGL fallback changes vid_renderer,
+					 * so rebuild the window flags for the current renderer. */
+					SDL_WindowFlags flags = VID_SDL_WindowFlags();
+					sdl_window = VID_SDL_CreateWindow(VID_ModeIsHighDensity() ? flags : (flags & ~SDL_WINDOW_HIGH_PIXEL_DENSITY));
+				}
 
 				if (sdl_window) {
 					if (!r_fullscreen.integer) {
