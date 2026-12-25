@@ -96,8 +96,6 @@ qbool VK_CreateInstance(SDL_Window* window, VkInstance* instance)
 	createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	createInfo.pApplicationInfo = &appInfo;
 
-	Con_Printf("vulkan: instance create: window=%p flags=0x%llx (VULKAN=0x%llx)\n", (void*)window, window ? (unsigned long long)SDL_GetWindowFlags(window) : 0ULL, (unsigned long long)SDL_WINDOW_VULKAN);
-
 	sdlExtensionStrings = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
 	if (!sdlExtensionStrings) {
 		Con_Printf("vulkan:GetInstanceExtensions() failed: %s\n", SDL_GetError());
